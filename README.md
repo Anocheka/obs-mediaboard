@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/icon-256.png" width="128" alt="OBS Mediaboard icon"></p>
+
 # OBS Mediaboard
 
 An OBS Studio plugin that adds **Mediaboard** docks: play sounds, videos and pictures from a list, with one click, a hotkey or a remote command.

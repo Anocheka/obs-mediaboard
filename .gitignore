@@ -25,4 +25,5 @@
 # Exclude CMake build number cache
 /cmake/.CMakeBuildNumber
 !/tools
+!/assets
 !build-macos.sh
