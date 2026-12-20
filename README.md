@@ -21,6 +21,12 @@ Mediaboard is a fork of [obs-soundboard](https://github.com/cg2121/obs-soundboar
 - obs-websocket vendor `mediaboard` (Bitfocus Companion, Stream Deck…): `GetMediaBoards`, `PlayMedia`, `ToggleMedia`, `StopMedia`, `PauseMedia`, `LoopMedia`, `StopAll`
 - 16 languages
 
+## Screenshots
+
+![Advanced playback controls](assets/slide-playback.jpg)
+
+![Scene rules](assets/slide-scenes.jpg)
+
 ## Install
 
 Works with OBS Studio 31 and later (tested on 32.2 and 33.0).
