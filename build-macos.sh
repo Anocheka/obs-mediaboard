@@ -1,11 +1,11 @@
 #!/bin/zsh
 # Manual build (no CMake/Xcode) against the installed OBS.app.
-# DEPS must contain obs-src/obs-studio-31.1.0 and qt6 (obs-deps 2025-05-23).
+# DEPS must contain obs-src/obs-studio-<OBS_VERSION> (default 33.0.3), qt6 (obs-deps 2026-10-23) and simde-0.8.2.
 set -e
 setopt shwordsplit
-DEPS=${DEPS:?set DEPS to a folder with obs-src/obs-studio-31.1.0 and qt6}
+DEPS=${DEPS:?set DEPS to a folder with obs-src/obs-studio-<version>, qt6 and simde-0.8.2}
 SRC=$(cd "$(dirname "$0")" && pwd)/src
-OBS=$DEPS/obs-src/obs-studio-31.1.0
+OBS=$DEPS/obs-src/obs-studio-${OBS_VERSION:-33.0.3}
 QT=$DEPS/qt6
 FW=/Applications/OBS.app/Contents/Frameworks
 B=${BUILD_DIR:-$PWD/build_local}
@@ -16,7 +16,7 @@ cat > $B/gen/obsconfig.h <<EOF
 #define OBS_RELEASE_CANDIDATE 0
 #define OBS_BETA 0
 EOF
-sed -e 's/@CMAKE_PROJECT_NAME@/obs-mediaboard/' -e 's/@CMAKE_PROJECT_VERSION@/2.0.0/' \
+sed -e 's/@CMAKE_PROJECT_NAME@/obs-mediaboard/' -e 's/@CMAKE_PROJECT_VERSION@/3.0.1/' \
   $SRC/plugin-support.c.in > $B/gen/plugin-support.c
 
 for f in Mediaboard MediaEdit MediaControls; do
@@ -38,7 +38,7 @@ for m in $B/gen/moc_*.cpp; do
 done
 
 ARCH="-arch arm64 -mmacosx-version-min=12.0"
-INC="-I$B/gen -I$SRC -I$OBS/libobs -I$OBS/frontend/api $QTINC"
+INC="-I$B/gen -I$SRC -I$DEPS/simde-0.8.2 -I$OBS/libobs -I$OBS/frontend/api $QTINC"
 DEF="-DQT_NO_DEBUG -DQT_CORE_LIB -DQT_GUI_LIB -DQT_WIDGETS_LIB"
 WARN="-Wno-quoted-include-in-framework-header -Wno-comma -w"
 

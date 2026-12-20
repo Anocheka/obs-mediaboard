@@ -21,6 +21,8 @@ Mediaboard is a fork of [obs-soundboard](https://github.com/cg2121/obs-soundboar
 
 ## Install
 
+Works with OBS Studio 31 and later (tested on 32.2 and 33.0).
+
 Download the package for your system from the [Releases](../../releases) page and install it like any OBS plugin. On macOS, copy `obs-mediaboard.plugin` to `~/Library/Application Support/obs-studio/plugins/`.
 
 Settings from the original obs-soundboard are picked up automatically.

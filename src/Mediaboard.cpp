@@ -4369,14 +4369,14 @@ void registerWebsocketVendor()
 {
 	obs_websocket_vendor vendor = obs_websocket_register_vendor("mediaboard");
 	if (!vendor) {
-		blog(LOG_INFO, "[Media board] obs-websocket not available: no remote control");
+		blog(LOG_INFO, "[Mediaboard] obs-websocket not available: no remote control");
 		return;
 	}
 	obs_websocket_vendor_register_request(vendor, "GetMediaBoards", wsGetMediaboards, nullptr);
 	static const char *commands[] = {"PlayMedia", "ToggleMedia", "StopMedia", "PauseMedia", "LoopMedia", "StopAll"};
 	for (const char *c : commands)
 		obs_websocket_vendor_register_request(vendor, c, wsCommand, (void *)c);
-	blog(LOG_INFO, "[Media board] obs-websocket vendor 'mediaboard' registered");
+	blog(LOG_INFO, "[Mediaboard] obs-websocket vendor 'mediaboard' registered");
 }
 } // namespace
 
