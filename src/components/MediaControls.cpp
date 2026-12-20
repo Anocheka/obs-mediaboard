@@ -284,7 +284,6 @@ void MediaControls::RefreshControls()
 		setVisible(barVisible);
 	}
 
-	bool has_playlist = strcmp(id, "ffmpeg_source") != 0;
 	ui->previousButton->setVisible(false);
 	ui->nextButton->setVisible(false);
 
