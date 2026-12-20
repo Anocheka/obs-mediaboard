@@ -1,6 +1,8 @@
-<p align="center"><img src="assets/icon-256.png" width="128" alt="OBS Mediaboard icon"></p>
+<p align="center"><img src="assets/icon-256.png" width="128" alt="Mediaboard icon"></p>
 
-# OBS Mediaboard
+# Mediaboard
+
+*A third-party plugin for OBS Studio. Not affiliated with or endorsed by the OBS Project.*
 
 An OBS Studio plugin that adds **Mediaboard** docks: play sounds, videos and pictures from a list, with one click, a hotkey or a remote command.
 
@@ -48,6 +50,16 @@ Add `"board": "Mediaboard 2"` to target a specific board.
 ## Building
 
 Built like any OBS plugin from the [obs-plugintemplate](https://github.com/obsproject/obs-plugintemplate) (CMake, see `.github/workflows`).
+
+## How it was made (AI disclosure)
+
+Mediaboard is a fork of [obs-soundboard](https://github.com/cg2121/obs-soundboard) by cg2121, which provides the base (project structure, build system, the dock, playback and hotkeys).
+
+Everything added in this fork was vibe coded: the code was written by Claude (Anthropic), an AI coding assistant. My part was the one of a product designer: I'm a professional live streamer, I came up with every feature from real shows, decided how each one should behave and feel, and tested each change in OBS 32 and 33 until it was right. The icon and the screenshot slides were made with Gemini (Google).
+
+About 30% of the current source is cg2121's original code; the rest was written with Claude.
+
+Bugs and ideas: please open an issue on GitHub.
 
 ## Credits
 
