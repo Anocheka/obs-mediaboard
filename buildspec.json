@@ -33,15 +33,15 @@
   },
   "platformConfig": {
     "macos": {
-      "bundleId": "com.obs-plugin.obs-soundboard"
+      "bundleId": "com.obs-plugin.obs-mediaboard"
     },
     "windows": {
       "appUUID": "A6E6709D-CF9E-4BF8-98B9-CCC9EC0DB839"
     }
   },
-  "name": "obs-soundboard",
-  "displayName": "OBS Soundboard",
-  "version": "2.0.0",
+  "name": "obs-mediaboard",
+  "displayName": "OBS Mediaboard",
+  "version": "3.0.0",
   "author": "cg2121",
   "website": "https://github.com/cg2121",
   "email": "claytong1214@gmail.com"

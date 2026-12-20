@@ -10,7 +10,7 @@ class Ui_MediaControls;
 class MediaControls : public QWidget {
 	Q_OBJECT
 
-	friend class Soundboard;
+	friend class Mediaboard;
 
 private:
 	std::vector<OBSSignal> sigs;
@@ -78,4 +78,14 @@ public:
 	OBSSource GetSource();
 	void SetSource(OBSSource newSource);
 	bool MediaPaused();
+
+	/* The play/stop buttons live on the sound rows: the bar only shows
+	 * the elapsed / total time of the selected sound, when enabled. */
+	void SetBarVisible(bool visible);
+	void SetSliderVisible(bool visible);
+	bool barVisible = true;
+
+signals:
+	/* Play pressed while no sound is attached (selected sound not playing). */
+	void playRequested();
 };

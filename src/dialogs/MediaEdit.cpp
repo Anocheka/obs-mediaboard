@@ -67,7 +67,12 @@ void MediaEdit::on_browseButton_clicked()
 		folder = QStandardPaths::writableLocation(QStandardPaths::HomeLocation);
 
 	QString fileName = QFileDialog::getOpenFileName(this, QTStr("OpenAudioFile"), folder,
-							("Audio (*.mp3 *.aac *.ogg *.wav *.flac)"));
+							QTStr("MediaFiles") +
+								" (*.mp3 *.aac *.ogg *.opus *.wav *.flac *.m4a "
+								"*.mp4 *.mov *.mkv *.webm *.avi *.gif *.png *.jpg *.jpeg "
+								"*.bmp *.webp *.tga);;Audio (*.mp3 *.aac "
+								"*.ogg *.opus *.wav *.flac *.m4a);;Video (*.mp4 *.mov *.mkv "
+								"*.webm *.avi *.gif);;Images (*.png *.jpg *.jpeg *.bmp *.webp *.tga)");
 
 	if (!fileName.isEmpty())
 		ui->path->setText(fileName);

@@ -27,12 +27,30 @@ MediaObj::MediaObj(const QString &name_, const QString &path_) : name(name_), pa
 
 	hotkey = obs_hotkey_register_frontend(QT_TO_UTF8(hotkeyName), QT_TO_UTF8(hotkeyName), playSound, this);
 
+	/* Extra hotkeys: pause / resume and stop this sound. */
+	auto pauseSound = [](void *data, obs_hotkey_id, obs_hotkey_t *, bool pressed) {
+		MediaObj *sound = static_cast<MediaObj *>(data);
+		if (pressed)
+			QMetaObject::invokeMethod(sound, [sound]() { emit sound->pauseHotkeyPressed(sound); });
+	};
+	auto stopSound = [](void *data, obs_hotkey_id, obs_hotkey_t *, bool pressed) {
+		MediaObj *sound = static_cast<MediaObj *>(data);
+		if (pressed)
+			QMetaObject::invokeMethod(sound, [sound]() { emit sound->stopHotkeyPressed(sound); });
+	};
+	QString pauseName = QTStr("SoundPauseHotkey").arg(name);
+	QString stopName = QTStr("SoundStopHotkey").arg(name);
+	pauseHotkey = obs_hotkey_register_frontend(QT_TO_UTF8(pauseName), QT_TO_UTF8(pauseName), pauseSound, this);
+	stopHotkey = obs_hotkey_register_frontend(QT_TO_UTF8(stopName), QT_TO_UTF8(stopName), stopSound, this);
+
 	mediaItems.emplace_back(this);
 }
 
 MediaObj::~MediaObj()
 {
 	obs_hotkey_unregister(hotkey);
+	obs_hotkey_unregister(pauseHotkey);
+	obs_hotkey_unregister(stopHotkey);
 	mediaItems.erase(std::remove(mediaItems.begin(), mediaItems.end(), this), mediaItems.end());
 }
 
@@ -71,6 +89,13 @@ void MediaObj::setName(const QString &newName)
 	QString hotkeyName = QTStr("SoundHotkey").arg(name);
 	obs_hotkey_set_name(hotkey, QT_TO_UTF8(hotkeyName));
 	obs_hotkey_set_description(hotkey, QT_TO_UTF8(hotkeyName));
+
+	QString pauseName = QTStr("SoundPauseHotkey").arg(name);
+	obs_hotkey_set_name(pauseHotkey, QT_TO_UTF8(pauseName));
+	obs_hotkey_set_description(pauseHotkey, QT_TO_UTF8(pauseName));
+	QString stopName = QTStr("SoundStopHotkey").arg(name);
+	obs_hotkey_set_name(stopHotkey, QT_TO_UTF8(stopName));
+	obs_hotkey_set_description(stopHotkey, QT_TO_UTF8(stopName));
 
 	emit renamed(this);
 }

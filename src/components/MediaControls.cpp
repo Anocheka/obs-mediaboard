@@ -48,6 +48,14 @@ void MediaControls::OBSMediaPrevious(void *data, calldata_t *)
 MediaControls::MediaControls(QWidget *parent) : QWidget(parent), ui(new Ui::MediaControls)
 {
 	ui->setupUi(this);
+	ui->slider->setVisible(false);
+	ui->emptySpaceAgain->setVisible(true);
+	/* Buttons are on the sound rows now. */
+	for (QPushButton *b : {ui->playPauseButton, ui->stopButton, ui->previousButton, ui->nextButton})
+		b->setMinimumHeight(30);
+	ui->playPauseButton->hide();
+	ui->stopButton->hide();
+	layout()->setContentsMargins(8, 4, 8, 4);
 	setFocusPolicy(Qt::StrongFocus);
 
 	connect(&mediaTimer, &QTimer::timeout, this, &MediaControls::SetSliderPosition);
@@ -252,23 +260,38 @@ void MediaControls::RefreshControls()
 		id = obs_source_get_unversioned_id(source);
 	}
 
-	if (!source || !(flags & OBS_SOURCE_CONTROLLABLE_MEDIA)) {
+	if (!source) {
+		/* Idle: the selected sound isn't playing. Keep the bar visible,
+		 * play starts the selected sound. */
+		ui->previousButton->setVisible(false);
+		ui->nextButton->setVisible(false);
+		ui->slider->setVisible(false);
+		ui->emptySpaceAgain->setVisible(true);
+		isSlideshow = false;
+		SetRestartState();
+		setEnabled(true);
+		setVisible(barVisible);
+		return;
+	}
+
+	if (!(flags & OBS_SOURCE_CONTROLLABLE_MEDIA)) {
 		SetRestartState();
 		setEnabled(false);
 		hide();
 		return;
 	} else {
 		setEnabled(true);
-		show();
+		setVisible(barVisible);
 	}
 
 	bool has_playlist = strcmp(id, "ffmpeg_source") != 0;
-	ui->previousButton->setVisible(has_playlist);
-	ui->nextButton->setVisible(has_playlist);
+	ui->previousButton->setVisible(false);
+	ui->nextButton->setVisible(false);
 
 	isSlideshow = strcmp(id, "slideshow") == 0;
-	ui->slider->setVisible(!isSlideshow);
-	ui->emptySpaceAgain->setVisible(isSlideshow);
+	/* No seek bar: the playhead is moved by clicking the sound. */
+	ui->slider->setVisible(false);
+	ui->emptySpaceAgain->setVisible(true);
 
 	obs_media_state state = obs_source_media_get_state(source);
 
@@ -356,6 +379,7 @@ void MediaControls::on_playPauseButton_clicked()
 {
 	OBSSource source = OBSGetStrongRef(weakSource);
 	if (!source) {
+		emit playRequested();
 		return;
 	}
 
@@ -523,4 +547,20 @@ void MediaControls::UpdateLabels(int val)
 		ui->durationLabel->setText(FormatSeconds((int)(duration / 1000.0f)));
 	else
 		ui->durationLabel->setText(QString("-") + FormatSeconds((int)((duration - time) / 1000.0f)));
+}
+
+void MediaControls::SetSliderVisible(bool visible)
+{
+	ui->slider->setVisible(visible);
+	ui->emptySpaceAgain->setVisible(!visible);
+	/* The time is shown next to the gear: the slider takes the full width. */
+	ui->timerLabel->setVisible(false);
+	ui->label->setVisible(false);
+	ui->durationLabel->setVisible(false);
+}
+
+void MediaControls::SetBarVisible(bool visible)
+{
+	barVisible = visible;
+	setVisible(visible && isEnabled());
 }
