@@ -23,7 +23,7 @@ Mediaboard is a fork of [obs-soundboard](https://github.com/cg2121/obs-soundboar
 
 ## Screenshots
 
-![Advanced playback controls](assets/slide-playback.jpg)
+![Live playback status](assets/slide-status.jpg)
 
 ![Scene rules](assets/slide-scenes.jpg)
 
