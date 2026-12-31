@@ -17,7 +17,7 @@ cat > $B/gen/obsconfig.h <<EOF
 #define OBS_RELEASE_CANDIDATE 0
 #define OBS_BETA 0
 EOF
-sed -e 's/@CMAKE_PROJECT_NAME@/obs-mediaboard/' -e 's/@CMAKE_PROJECT_VERSION@/4.0.0/' \
+sed -e 's/@CMAKE_PROJECT_NAME@/obs-mediaboard/' -e 's/@CMAKE_PROJECT_VERSION@/4.0.1/' \
   $SRC/plugin-support.c.in > $B/gen/plugin-support.c
 
 for f in Mediaboard MediaEdit MediaControls; do
