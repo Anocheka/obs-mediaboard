@@ -9,10 +9,15 @@
 
 std::vector<MediaObj *> MediaObj::mediaItems;
 
-MediaObj::MediaObj(const QString &name_, const QString &path_) : name(name_), path(path_)
+MediaObj::MediaObj(const QString &name_, const QString &path_, const QString &uuid_)
+	: uuid(uuid_),
+	  name(name_),
+	  path(path_)
 {
-	BPtr<char> uuid_ = os_generate_uuid();
-	uuid = uuid_.Get();
+	if (uuid.isEmpty()) {
+		BPtr<char> generated = os_generate_uuid();
+		uuid = generated.Get();
+	}
 
 	QString hotkeyName = QTStr("SoundHotkey").arg(name);
 

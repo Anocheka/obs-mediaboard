@@ -1,5 +1,11 @@
 #pragma once
 
+#include "audio/DeviceOutput.hpp"
+
+#include <QFileSystemWatcher>
+#include <QHash>
+#include <QTimer>
+#include <QList>
 #include <QWidget>
 
 #include <obs.hpp>
@@ -21,6 +27,9 @@ class QLabel;
 class QListWidgetItem;
 class QMenu;
 class SceneTree;
+class QCheckBox;
+class QSlider;
+class QToolButton;
 class Ui_Mediaboard;
 
 class VolumeOverlay;
@@ -35,15 +44,18 @@ private:
 	MediaObj *getCurrentMediaObj();
 	QListWidgetItem *findItem(MediaObj *obj);
 
+	/* The board in the Audio Mixer (see BoardOutput), and the media it plays;
+	 * the other media playing at the same time are in voices. */
 	OBSSourceAutoRelease source;
+	OBSSourceAutoRelease player;
 
 	bool actionsEnabled = false;
+	bool deleted = false; /* see deleteBoard */
 
 	QAction *renameMedia = nullptr;
 
 	/* Extra "voices": additional hidden sources used to play several sounds
-	 * at the same time. The main source (output channel 63) keeps the media
-	 * controls; voices use output channels 62 and below. */
+	 * at the same time. */
 	struct Voice {
 		OBSSourceAutoRelease source;
 		QString uuid;
@@ -68,31 +80,52 @@ private:
 	std::set<obs_source_t *> unseekable;
 	std::map<obs_source_t *, int> seekCount;
 	bool loadingMedia = false;
-	struct Handoff {
-		int64_t time;
-		double gain;
-		qint64 at;
-		bool seeked = false;
-	};
-	std::map<obs_source_t *, Handoff> handoffs;
-	QListWidgetItem *movedItem = nullptr;
+
+	void releaseMain();
+	void startNow(MediaObj *obj, bool forceVoice);
+
+	/* New media -> the ones it replaces: they fade out when it really starts. */
+	std::map<obs_source_t *, std::vector<obs_source_t *>> replaces;
+
+	/* Automatic crossfade (one media at a time only). */
+	bool autoCrossfade = false;
+	int crossfadeMs = 1000;
+	bool linkFades = false;
+	bool crossfadeActive() const { return !allowOverlap && autoCrossfade && crossfadeMs > 0; }
+	std::set<obs_source_t *> opaqueUnder;
+
+	/* Which picture or video is in front: list order, or last started. */
+	bool stackByList = true;
+	std::map<obs_source_t *, quint64> startOrder;
+	quint64 startCounter = 0;
+	void applyStacking();
+	QList<QListWidgetItem *> movedItems;
 	QLabel *timeLabel = nullptr;
 	void normalizeGroups();
 	void handleDrop();
-	bool seekBarShown = false;
-	bool contextGear = false;
+	QMenu *addMenu = nullptr; /* + button */
+	void fillAddMenu(QMenu *menu);
 	QString sceneNow;
-	void handOffMain();
 	bool isProblemMedia(MediaObj *obj, obs_source_t *src);
 	void updateSeekBar();
 	QStringList groupUuids(QListWidgetItem *header);
 	QStringList allMediaUuids();
 	void removeGroupWithMedia(QListWidgetItem *header);
 	void addMediaSceneMenus(QMenu *menu, const QStringList &uuids);
-	void addPercentWidget(QMenu *menu, const QString &label, int max, std::function<int()> get,
-			      std::function<void(int)> set);
-	void addFadeWidget(QMenu *menu, const QStringList &uuids, int in, int out,
-			   std::function<void(bool, int)> onChange = nullptr);
+	QSlider *addPercentWidget(QMenu *menu, const QString &label, int max, std::function<int()> get,
+				  std::function<void(int)> set);
+	QAction *addFadeWidget(QMenu *menu, const QStringList &uuids, int in, int out,
+			       std::function<void(bool, int)> onChange = nullptr);
+	/* What it shows depends on the play mode. */
+	QMenu *addFadesMenu(QMenu *menu, const QStringList &uuids, const QString &title, bool boardDefault = false);
+
+	/* Several rows selected: their settings are changed together. */
+	QList<QListWidgetItem *> selectedRows();
+	QStringList selectedUuids();
+	void addSelectionMenu(QMenu *menu);
+	void selectRow(QListWidgetItem *item);
+	void newGroupFromSelection();
+	void removeSelection();
 	QTimer engineTimer;
 	int fadeInMs = 0;
 	int fadeOutMs = 0;
@@ -105,7 +138,7 @@ private:
 	void startFade(obs_source_t *src, double to, int ms, bool stopAfter);
 	void applyGain(obs_source_t *src);
 	void engineTick();
-	void fadeStopOthers(const QString &keepUuid);
+	void wake();
 	std::vector<obs_source_t *> activeSources();
 	void setCoverFilter(obs_source_t *src, const QString &path);
 	void openTrimDialog(MediaObj *obj);
@@ -121,9 +154,21 @@ private:
 	std::set<std::string> includeScenes;
 	void addSceneChecklist(QMenu *menu, std::function<bool(const std::string &)> isChecked,
 			       std::function<void(const std::string &, bool)> setChecked);
-	void addMediaFadeWidget(QMenu *menu, MediaObj *obj);
-	void exportBoard();
-	void importBoard();
+	bool exportBoard();
+	/* Deleted or replaced boards are kept for a while. */
+	void backupBoard();
+	void fillMediaMenu(QMenu *menu, QListWidgetItem *item);
+	void importFile(const QString &file, bool asNew);
+	void importMedia(obs_data_t *board, bool keepCurrent);
+
+	/* Each picture or video has its own place, set in the shown scene. */
+	std::map<obs_source_t *, QByteArray> placed; /* as it was put */
+	void applyPosition(obs_source_t *src, MediaObj *obj);
+	void storePositions();
+	void addPositionMenu(QMenu *menu, QListWidgetItem *item);
+	void setPositions(const QStringList &uuids, const QByteArray &position);
+	QString shownSceneName();
+	void addShowSceneAction(QMenu *menu);
 	bool loadImported(obs_data_t *data, const QString &file);
 
 	/* Groups ("sound banks"): header rows in the list; the sounds below a
@@ -138,7 +183,7 @@ private:
 	void newGroupInteractive();
 	void renameGroupInteractive(QListWidgetItem *header);
 	void removeGroup(QListWidgetItem *header);
-	void addMoveToGroupMenu(QMenu *menu, QListWidgetItem *item);
+	void addMoveToGroupMenu(QMenu *menu, const QList<QListWidgetItem *> &items);
 
 	/* Hidden scene holding the mediaboard sources: it is what goes to the
 	 * output channel, so the cover art can be moved/resized. While "show
@@ -149,7 +194,7 @@ private:
 	OBSDataAutoRelease savedTransform;
 	obs_scene_t *activeScene();
 	void ensureMainItem();
-	void addVoiceItem(obs_source_t *voice);
+	void addVoiceItem(obs_source_t *voice, MediaObj *obj);
 	void removeSourceItems(obs_source_t *src);
 	void setSceneShown(bool show);
 	void hideSceneNow();
@@ -183,9 +228,10 @@ private:
 	QAction *stopAllAction = nullptr;
 
 	void buildGearMenu();
+	qint64 mainStartedAt = 0;
 	bool isMainActive();
 	obs_source_t *playOnVoice(MediaObj *obj);
-	void syncVoiceWithMain(obs_source_t *voice);
+	void updateMix();
 	void removeVoice(size_t idx);
 	void clearVoices();
 	void applyOutput();
@@ -195,6 +241,104 @@ private:
 	bool hoverStopAll = false;
 	bool clickSelectMode = false;
 	bool doubleClickToggle = true;
+	bool doubleClickPause = false; /* pause / resume instead of stop */
+
+	/* Monitoring: the device of OBS and / or devices of the computer */
+	struct Listener {
+		DeviceOutput output;
+		QString id, name;
+		qint64 retryAt = 0;
+	};
+	std::vector<std::unique_ptr<Listener>> listeners; /* chosen devices */
+	bool listenersOn = false;
+	bool monitoringLater = false; /* once the source is there */
+	bool monitorObs = true;       /* OBS device chosen (kept while off) */
+	uint32_t listenMixers = 0;    /* tracks to give back when sent out again */
+	bool monitoring();
+	bool monitorsObs();
+	void chooseObsOutput(bool chosen);
+	void chooseOutput(const DeviceOutput::Device &device, bool chosen);
+	void setMonitoring(bool on);
+	void loadListeners(obs_data_t *data);
+	void addListenMenu(QMenu *menu);
+	void setListenSends(bool send);
+	bool listenSends();
+	void tickListen(qint64 now);
+
+	/* Groups linked to a folder */
+	QFileSystemWatcher folderWatcher;
+	QTimer folderTimer;
+	QHash<QString, qint64> folderSizes;
+	void addFolderMenu(QMenu *menu, QListWidgetItem *header);
+	void chooseGroupFolder(QListWidgetItem *header);
+	void addFolder(const QString &path);
+	void addFolderInteractive();
+
+	/* Sorting: one group, or without header every group and the media
+	 * without group (groups stay where they are). */
+	enum class SortKey { Name, Length, Type };
+	void addSortMenu(QMenu *menu, QListWidgetItem *header);
+	void sortMedia(const QString &group, SortKey key);
+	QList<QListWidgetItem *> sortedRows(const QString &group, SortKey key);
+	int currentSort(const QString &group);
+	QHash<QString, int> sortKeys; /* by group, empty for the whole board */
+	void sortByLength(const QString &group);
+	std::vector<std::pair<QString, OBSSourceAutoRelease>> lengthProbes;
+	QStringList lengthQueue;
+	QTimer lengthTimer;
+	qint64 lengthSince = 0;
+	QString lengthGroup;
+	bool lengthSort = false; /* sort once the lengths are read */
+	void requestLength(const QString &path);
+
+	/* Where a media starts when its playhead was moved before playing */
+	QHash<QString, int64_t> cues;
+	int64_t startPoint(MediaObj *obj);
+
+	/* Buttons next to the gear */
+	QAction *timeAction = nullptr;
+	QString idlePath; /* its length was asked for */
+	QAction *listenAction = nullptr;
+	QAction *volumeAction = nullptr;
+	int toolbarState = -1;
+	void addToolbarMenus();
+	void updateToolbarIcons();
+	int toolbarRoom(const QList<QAction *> &except);
+	void addBoardVolume(QMenu *menu);
+	QCheckBox *addMenuBox(QMenu *menu, const QString &text, bool checked, std::function<void(bool)> changed,
+			      const QString &tip = QString());
+	std::vector<QCheckBox *> addMenuChoice(QMenu *menu, const QStringList &texts, int current,
+					       std::function<void(int)> chosen);
+	void fillListenMenu(QMenu *menu);
+	QMenu *listenMenu = nullptr;
+	QToolButton *listenButton = nullptr;
+	QToolButton *removeButton = nullptr;
+	QMenu *removeMenu = nullptr; /* a group is selected: with or without its media */
+	bool pressedEmpty = false;
+	void setVolumes(const QStringList &uuids, int percent);
+	void setBoardVolume(int percent);
+	bool boardMuted();
+	void setBoardMuted(bool mute);
+
+	/* Undo / redo, through the ones of OBS: the board is compared with its
+	 * previous state, so every way to change it is covered. */
+	QTimer undoTimer;
+	QByteArray undoState, undoKey;
+	bool undoReady = false;
+	QByteArray boardState(bool forCompare);
+	void restoreState(const char *json);
+	void tickUndo();
+	static void undoCallback(const char *data);
+	void saveMediaSettings(obs_data_t *settings, MediaObj *obj);
+	void loadMediaSettings(MediaObj *obj, obs_data_t *settings);
+	void connectMedia(MediaObj *obj);
+	void linkFolder(QListWidgetItem *header, const QString &path);
+	int refreshFolder(QListWidgetItem *header, bool onlyNew);
+	void refreshFolders();
+	void watchFolders();
+
+	/* Hotkeys of one media */
+	void addHotkeyMenu(QMenu *menu, MediaObj *obj);
 	bool hideCovers = false;
 	qint64 lastDoubleClickAt = 0;
 	QTimer pendingSeekTimer;
@@ -208,6 +352,8 @@ private:
 	int hoverRow = -1;
 	int hoverPart = 0;
 	bool swallowRelease = false;
+	QString hoverPath;
+	void showLength(QListWidgetItem *item);
 	bool hitRowControl(const QPoint &pos, int *row, int *part);
 	void rowControlClicked(int row, int part);
 	qint64 selectionChangedAt = 0;
@@ -244,10 +390,11 @@ private slots:
 	void stopAll();
 
 public:
+	static void showTrash();
 	Mediaboard(const QString &id, const QString &name, int channel, QWidget *parent = nullptr);
 	~Mediaboard();
 
-	QString boardId;   /* empty for the first (original) mediaboard */
+	QString boardId; /* empty for the first (original) mediaboard */
 	QString boardName;
 	QString dockId;
 	int outputChannel = 63;
@@ -255,9 +402,18 @@ public:
 
 	/* obs-websocket vendor requests (Companion, Stream Deck...). */
 	MediaObj *findSound(const QString &nameOrUuid);
-	bool remoteCommand(const QString &command, MediaObj *obj);
+	bool remoteCommand(const QString &command, MediaObj *obj, int percent = 100);
+	static std::vector<Mediaboard *> all();
+	QList<MediaObj *> mediaObjects();
+
+	/* Settings of new boards, chosen in the settings of the plugin. */
+	void applyDefaults();
+	void importBoard();
+	bool writeBoard(const QString &file, const QString &collection = QString());
+	static void exportSeveral();
 	void describe(obs_data_t *out);
 	void destroyBoard();
+	void setDeleted(bool on);
 
 	OBSDataArray saveMedia();
 	void loadMedia(OBSDataArray array);
@@ -295,6 +451,7 @@ public:
 	static constexpr int LoopRole = Qt::UserRole + 6;      // bool: loop enabled
 	static constexpr int StillRole = Qt::UserRole + 7;     // bool: still image (no time)
 	static constexpr int MemberRole = Qt::UserRole + 8;    // QString: group of a media ("" = none)
+	static constexpr int LengthRole = Qt::UserRole + 14;   // ms, once the mouse was over the media
 
 	enum Part { PartNone = 0, PartIcon = 1, PartStop = 2, PartLoop = 3, PartArrow = 4, PartPlay = 5 };
 	struct Controls {
@@ -303,7 +460,8 @@ public:
 		QRect loop;
 		QRect timer;
 	};
-	static Controls layoutControls(const QRect &visible, bool grid, const QFont &font, const QString &timerText);
+	static Controls layoutControls(const QRect &visible, bool grid, const QFont &font, bool still,
+				       qlonglong length);
 	/* Left offset of a media row inside a group (list mode). */
 	static int indentFor(const QModelIndex &index, bool grid);
 	/* Expand/collapse arrow of a group header. */

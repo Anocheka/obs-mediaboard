@@ -5,6 +5,8 @@
 
 #include <QToolTip>
 
+#include <cmath>
+
 #include "moc_MediaControls.cpp"
 
 #define MainStr(str) QString(obs_frontend_get_locale_string(str))
@@ -106,12 +108,9 @@ bool MediaControls::MediaPaused()
 int64_t MediaControls::GetSliderTime(int val)
 {
 	OBSSource source = OBSGetStrongRef(weakSource);
-	if (!source) {
-		return 0;
-	}
 
-	float percent = (float)val / (float)ui->slider->maximum();
-	float duration = (float)obs_source_media_get_duration(source);
+	double percent = (double)val / (double)ui->slider->maximum();
+	double duration = source ? (double)obs_source_media_get_duration(source) : (double)idleDuration;
 	int64_t seekTo = (int64_t)(percent * duration);
 
 	return seekTo;
@@ -169,6 +168,10 @@ void MediaControls::AbsoluteSliderHovered(int val)
 
 void MediaControls::AbsoluteSliderMoved(int val)
 {
+	if (!OBSSource(OBSGetStrongRef(weakSource))) {
+		emit idleSeek(GetSliderTime(val));
+		return;
+	}
 	if (seekTimer.isActive()) {
 		seek = val;
 		UpdateLabels(seek);
@@ -546,6 +549,24 @@ void MediaControls::UpdateLabels(int val)
 		ui->durationLabel->setText(FormatSeconds((int)(duration / 1000.0f)));
 	else
 		ui->durationLabel->setText(QString("-") + FormatSeconds((int)((duration - time) / 1000.0f)));
+}
+
+void MediaControls::SetIdle(int64_t duration, int64_t position, bool canSeek)
+{
+	if (OBSSource(OBSGetStrongRef(weakSource)))
+		return;
+	idleDuration = duration;
+	if (ui->slider->isEnabled() != (canSeek && duration > 0))
+		ui->slider->setEnabled(canSeek && duration > 0);
+	if (!ui->slider->isSliderDown())
+		ui->slider->setValue(
+			duration > 0 ? (int)std::lround((double)position / (double)duration * ui->slider->maximum())
+				     : 0);
+}
+
+bool MediaControls::SliderShown()
+{
+	return ui->slider->isVisibleTo(this) && isVisibleTo(parentWidget());
 }
 
 void MediaControls::SetSliderVisible(bool visible)

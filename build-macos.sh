@@ -1,9 +1,10 @@
 #!/bin/zsh
 # Manual build (no CMake/Xcode) against the installed OBS.app.
-# DEPS must contain obs-src/obs-studio-<OBS_VERSION> (default 33.0.3), qt6 (obs-deps 2026-10-23) and simde-0.8.2.
+# DEPS must contain obs-src/obs-studio-<OBS_VERSION> (default 33.0.3), qt6 (obs-deps 2026-10-23), simde-0.8.2
+# miniaudio/miniaudio.h and rtmidi/RtMidi.cpp + .h (the versions are in CMakeLists.txt).
 set -e
 setopt shwordsplit
-DEPS=${DEPS:?set DEPS to a folder with obs-src/obs-studio-<version>, qt6 and simde-0.8.2}
+DEPS=${DEPS:?set DEPS to a folder with obs-src/obs-studio-<version>, qt6, simde-0.8.2, miniaudio and rtmidi}
 SRC=$(cd "$(dirname "$0")" && pwd)/src
 OBS=$DEPS/obs-src/obs-studio-${OBS_VERSION:-33.0.3}
 QT=$DEPS/qt6
@@ -16,7 +17,7 @@ cat > $B/gen/obsconfig.h <<EOF
 #define OBS_RELEASE_CANDIDATE 0
 #define OBS_BETA 0
 EOF
-sed -e 's/@CMAKE_PROJECT_NAME@/obs-mediaboard/' -e 's/@CMAKE_PROJECT_VERSION@/3.0.2/' \
+sed -e 's/@CMAKE_PROJECT_NAME@/obs-mediaboard/' -e 's/@CMAKE_PROJECT_VERSION@/4.0.0/' \
   $SRC/plugin-support.c.in > $B/gen/plugin-support.c
 
 for f in Mediaboard MediaEdit MediaControls; do
@@ -38,13 +39,13 @@ for m in $B/gen/moc_*.cpp; do
 done
 
 ARCH="-arch arm64 -mmacosx-version-min=12.0"
-INC="-I$B/gen -I$SRC -I$DEPS/simde-0.8.2 -I$OBS/libobs -I$OBS/frontend/api $QTINC"
+INC="-I$B/gen -I$SRC -I$DEPS/miniaudio -I$DEPS/rtmidi -I$DEPS/simde-0.8.2 -I$OBS/libobs -I$OBS/frontend/api $QTINC"
 DEF="-DQT_NO_DEBUG -DQT_CORE_LIB -DQT_GUI_LIB -DQT_WIDGETS_LIB"
 WARN="-Wno-quoted-include-in-framework-header -Wno-comma -w"
 
 objs=()
 for f in Mediaboard components/MediaControls components/SceneTree components/AbsoluteSlider \
-         components/SliderIgnorewheel dialogs/MediaEdit models/MediaData; do
+         components/SliderIgnorewheel dialogs/MediaEdit models/MediaData audio/BoardOutput audio/DeviceOutput midi/MidiControl PluginSettings; do
   o=$B/$(basename $f).o
   clang++ -std=c++17 -O2 -fPIC $ARCH $INC $DEF $WARN -c $SRC/$f.cpp -o $o; objs+=$o
 done
@@ -54,8 +55,12 @@ for m in $EXTRA_MOC; do
 done
 clang -std=c17 -O2 -fPIC $ARCH $INC $WARN -c $B/gen/plugin-support.c -o $B/plugin-support.o; objs+=$B/plugin-support.o
 
+clang -std=c17 -O2 -fPIC $ARCH $INC $WARN -c $SRC/audio/miniaudio.c -o $B/miniaudio.o; objs+=$B/miniaudio.o
+clang++ -std=c++17 -O2 -fPIC $ARCH -D__MACOSX_CORE__ -w -c $DEPS/rtmidi/RtMidi.cpp -o $B/RtMidi.o; objs+=$B/RtMidi.o
+
 clang++ -bundle $ARCH -o $B/obs-mediaboard $objs \
   -F$FW -framework QtCore -framework QtGui -framework QtWidgets -framework libobs \
   $FW/obs-frontend-api.dylib \
+  -framework CoreFoundation -framework CoreAudio -framework CoreMIDI -framework AudioToolbox \
   -Wl,-rpath,@executable_path/../Frameworks
 echo BUILD OK: $B/obs-mediaboard

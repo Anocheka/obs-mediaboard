@@ -27,7 +27,6 @@ private:
 	void StartMediaTimer();
 	void StopMediaTimer();
 	void RefreshControls();
-	void SetScene(OBSScene scene);
 	int64_t GetSliderTime(int val);
 
 	static void OBSMediaStopped(void *data, calldata_t *calldata);
@@ -85,7 +84,16 @@ public:
 	void SetSliderVisible(bool visible);
 	bool barVisible = true;
 
+	/* The selected media is not playing: the slider shows where it will
+	 * start, and can be moved. */
+	void SetIdle(int64_t duration, int64_t position, bool canSeek);
+	bool SliderShown();
+
+private:
+	int64_t idleDuration = 0;
+
 signals:
 	/* Play pressed while no sound is attached (selected sound not playing). */
 	void playRequested();
+	void idleSeek(qint64 ms);
 };

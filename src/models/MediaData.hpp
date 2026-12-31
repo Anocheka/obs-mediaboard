@@ -33,6 +33,9 @@ private:
 	int dimPercent = 0;
 	bool autoPlay = false;
 
+	/* Its own place in the hidden scene (JSON, empty: the one of the board). */
+	QByteArray position;
+
 	/* Scenes where this media may play (empty include list = all). */
 	QStringList excludeScenes;
 	QStringList includeScenes;
@@ -42,7 +45,7 @@ private slots:
 	void released();
 
 public:
-	MediaObj(const QString &name, const QString &path);
+	MediaObj(const QString &name, const QString &path, const QString &uuid = QString());
 	~MediaObj();
 
 	static MediaObj *findByUUID(const QString &uuid);
@@ -78,6 +81,8 @@ public:
 	int getFadeOut() { return fadeOut; }
 	int getDimPercent() { return dimPercent; }
 	void setDimPercent(int v) { dimPercent = v; }
+	QByteArray getPosition() { return position; }
+	void setPosition(const QByteArray &p) { position = p; }
 	bool getAutoPlay() { return autoPlay; }
 	void setAutoPlay(bool v) { autoPlay = v; }
 
