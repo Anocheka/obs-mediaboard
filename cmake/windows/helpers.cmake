@@ -22,14 +22,18 @@ function(set_target_properties_plugin target)
 
   set_target_properties(${target} PROPERTIES VERSION 0 SOVERSION ${PLUGIN_VERSION})
 
-  install(TARGETS ${target} RUNTIME DESTINATION "${target}/bin/64bit" LIBRARY DESTINATION "${target}/bin/64bit")
+  # OBS 33 and later load "<plugin>/<plugin>.dll", OBS 31 and 32 load "<plugin>/bin/64bit/<plugin>.dll".
+  # OBS 33 skips the second one when the first one is loaded.
+  foreach(plugin_directory IN ITEMS "${target}" "${target}/bin/64bit")
+    install(TARGETS ${target} RUNTIME DESTINATION "${plugin_directory}" LIBRARY DESTINATION "${plugin_directory}")
 
-  install(
-    FILES "$<TARGET_PDB_FILE:${target}>"
-    CONFIGURATIONS RelWithDebInfo Debug Release
-    DESTINATION "${target}/bin/64bit"
-    OPTIONAL
-  )
+    install(
+      FILES "$<TARGET_PDB_FILE:${target}>"
+      CONFIGURATIONS RelWithDebInfo Debug Release
+      DESTINATION "${plugin_directory}"
+      OPTIONAL
+    )
+  endforeach()
 
   if(TARGET plugin-support)
     target_link_libraries(${target} PRIVATE plugin-support)
