@@ -199,7 +199,8 @@ void BoardOutput::registerSource()
 	info.video_get_color_space = colorSpace;
 	info.enum_active_sources = enumActive;
 	info.audio_mix = mixAudio;
-	obs_register_source(&info);
+	/* Without what newer versions of OBS add: older ones would refuse it. */
+	obs_register_source_s(&info, offsetof(struct obs_source_info, video_get_color_space) + sizeof(void *));
 }
 
 void BoardOutput::setScene(obs_source_t *output, obs_scene_t *scene)
