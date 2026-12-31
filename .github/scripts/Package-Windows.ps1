@@ -73,6 +73,11 @@ function Package {
     tree /F "${ProjectRoot}/release/${Configuration}/${ProductName}"
     Copy-Item -Path "${ProjectRoot}/release/${Configuration}/${ProductName}/data/locale" -Destination "${ProjectRoot}/release-portable/${Configuration}/data/obs-plugins/${ProductName}/locale" -Recurse
     Copy-Item -Path "${ProjectRoot}/release/${Configuration}/${ProductName}/bin" -Destination "${ProjectRoot}/release-portable/${Configuration}/obs-plugins" -Recurse
+    # OBS 33 and later: plugins/<plugin>/<plugin>.dll and plugins/<plugin>/data
+    $PortablePlugin = "${ProjectRoot}/release-portable/${Configuration}/plugins/${ProductName}"
+    New-Item -ItemType Directory -Force -Path $PortablePlugin | Out-Null
+    Copy-Item -Path "${ProjectRoot}/release/${Configuration}/${ProductName}/${ProductName}.*" -Destination $PortablePlugin
+    Copy-Item -Path "${ProjectRoot}/release/${Configuration}/${ProductName}/data" -Destination $PortablePlugin -Recurse
     tree /F "${ProjectRoot}/release-portable/${Configuration}"
 
     $CompressArgs = @{
