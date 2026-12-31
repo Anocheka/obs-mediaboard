@@ -23,11 +23,15 @@ function(set_target_properties_plugin target)
     PROPERTIES VERSION ${PLUGIN_VERSION} SOVERSION ${PLUGIN_VERSION_MAJOR} PREFIX ""
   )
 
-  install(
-    TARGETS ${target}
-    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/obs-plugins
-  )
+  # "obs-modules/plugins" is the plugin location of OBS 33 and later, "obs-plugins" is the one of OBS 31 and 32.
+  # OBS 33 loads the first and skips the second, OBS 31 and 32 only know the second.
+  foreach(plugin_directory IN ITEMS obs-modules/plugins obs-plugins)
+    install(
+      TARGETS ${target}
+      RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+      LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/${plugin_directory}
+    )
+  endforeach()
 
   if(TARGET plugin-support)
     target_link_libraries(${target} PRIVATE plugin-support)
@@ -68,11 +72,13 @@ function(target_install_resources target)
       source_group("Resources/${relative_path}" FILES "${data_file}")
     endforeach()
 
-    install(
-      DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/data/"
-      DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/obs/obs-plugins/${target}
-      USE_SOURCE_PERMISSIONS
-    )
+    foreach(plugin_directory IN ITEMS obs-modules/plugins obs-plugins)
+      install(
+        DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/data/"
+        DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/obs/${plugin_directory}/${target}
+        USE_SOURCE_PERMISSIONS
+      )
+    endforeach()
 
     add_custom_command(
       TARGET ${target}
@@ -91,7 +97,9 @@ endfunction()
 function(target_add_resource target resource)
   message(DEBUG "Add resource '${resource}' to target ${target} at destination '${target_destination}'...")
 
-  install(FILES "${resource}" DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/obs/obs-plugins/${target})
+  foreach(plugin_directory IN ITEMS obs-modules/plugins obs-plugins)
+    install(FILES "${resource}" DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/obs/${plugin_directory}/${target})
+  endforeach()
 
   add_custom_command(
     TARGET ${target}
