@@ -408,7 +408,8 @@ void BoardTabs::dropEvent(QDropEvent *event)
 	event->setDropAction(Qt::IgnoreAction);
 	event->accept();
 	if (event->source() == list && index >= 0)
-		QMetaObject::invokeMethod(this, [this, index]() { emit mediaDropped(index); }, Qt::QueuedConnection);
+		QMetaObject::invokeMethod(
+			this, [this, index]() { emit mediaDropped(index); }, Qt::QueuedConnection);
 }
 
 BoardTabsView::BoardTabsView(BoardTabs *bar_, QWidget *parent) : QScrollArea(parent), bar(bar_)
