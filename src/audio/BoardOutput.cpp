@@ -8,6 +8,12 @@
 #include <memory>
 #include <mutex>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+
 const char *const BoardOutput::Id = "mediaboard_output";
 
 namespace {
@@ -181,6 +187,8 @@ bool mixAudio(void *data, uint64_t *ts, struct audio_output_data *out, size_t ch
 }
 } // namespace
 
+std::function<obs_missing_files_t *(obs_source_t *)> BoardOutput::missingFiles;
+
 void BoardOutput::registerSource()
 {
 	struct obs_source_info info = {};
@@ -199,6 +207,10 @@ void BoardOutput::registerSource()
 	info.video_get_color_space = colorSpace;
 	info.enum_active_sources = enumActive;
 	info.audio_mix = mixAudio;
+	info.missing_files = [](void *data) {
+		return BoardOutput::missingFiles ? BoardOutput::missingFiles(static_cast<Output *>(data)->self)
+						 : nullptr;
+	};
 	/* Without what newer versions of OBS add: older ones would refuse it. */
 	obs_register_source_s(&info, offsetof(struct obs_source_info, video_get_color_space) + sizeof(void *));
 }
@@ -253,4 +265,51 @@ void BoardOutput::setMedia(obs_source_t *output, const std::vector<obs_source_t 
 				.push_back(std::move(t));
 		o->taps.swap(taps);
 	}
+}
+
+namespace {
+/* Built for OBS 31: what came later is looked for when it runs. */
+template<typename T> T obsFunction(const char *name)
+{
+#ifdef _WIN32
+	HMODULE module = GetModuleHandleA("obs.dll");
+	return module ? reinterpret_cast<T>(reinterpret_cast<void *>(GetProcAddress(module, name))) : nullptr;
+#else
+	return reinterpret_cast<T>(dlsym(RTLD_DEFAULT, name));
+#endif
+}
+
+using GetMonitoring = bool (*)(const obs_source_t *);
+using SetMonitoring = void (*)(obs_source_t *, bool);
+
+GetMonitoring newGet()
+{
+	static const GetMonitoring get = obsFunction<GetMonitoring>("obs_source_get_monitoring_enabled");
+	return get;
+}
+
+SetMonitoring newSet()
+{
+	static const SetMonitoring set = obsFunction<SetMonitoring>("obs_source_set_monitoring_enabled");
+	return set;
+}
+} // namespace
+
+bool BoardOutput::monitored(obs_source_t *source)
+{
+	return newGet() ? newGet()(source) : obs_source_get_monitoring_type(source) != OBS_MONITORING_TYPE_NONE;
+}
+
+bool BoardOutput::monitorOnly(obs_source_t *source)
+{
+	return !newGet() && obs_source_get_monitoring_type(source) == OBS_MONITORING_TYPE_MONITOR_ONLY;
+}
+
+void BoardOutput::setMonitored(obs_source_t *source, bool on)
+{
+	if (newSet())
+		newSet()(source, on);
+	else
+		obs_source_set_monitoring_type(source,
+					       on ? OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT : OBS_MONITORING_TYPE_NONE);
 }

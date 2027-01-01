@@ -17,7 +17,7 @@ cat > $B/gen/obsconfig.h <<EOF
 #define OBS_RELEASE_CANDIDATE 0
 #define OBS_BETA 0
 EOF
-sed -e 's/@CMAKE_PROJECT_NAME@/obs-mediaboard/' -e 's/@CMAKE_PROJECT_VERSION@/4.0.1/' \
+sed -e 's/@CMAKE_PROJECT_NAME@/obs-mediaboard/' -e 's/@CMAKE_PROJECT_VERSION@/5.0.0/' \
   $SRC/plugin-support.c.in > $B/gen/plugin-support.c
 
 for f in Mediaboard MediaEdit MediaControls; do
@@ -25,7 +25,7 @@ for f in Mediaboard MediaEdit MediaControls; do
 done
 
 QTINC="-F$QT/lib -iframework $QT/lib -I$QT/lib/QtCore.framework/Headers -I$QT/lib/QtGui.framework/Headers -I$QT/lib/QtWidgets.framework/Headers"
-for h in Mediaboard components/MediaControls components/SceneTree components/AbsoluteSlider \
+for h in Mediaboard components/MediaControls components/BoardTabs components/MediaStrips components/SceneTree components/AbsoluteSlider \
          components/SliderIgnorewheel components/ClickableLabel dialogs/MediaEdit models/MediaData; do
   n=$(basename $h)
   grep -q Q_OBJECT $SRC/$h.hpp || continue
@@ -38,14 +38,14 @@ for m in $B/gen/moc_*.cpp; do
   grep -rq "\"$n\"" $SRC || EXTRA_MOC+=$m
 done
 
-ARCH="-arch arm64 -mmacosx-version-min=12.0"
+ARCH="-arch arm64 -mmacosx-version-min=13.0" # like the OBS it is linked with
 INC="-I$B/gen -I$SRC -I$DEPS/miniaudio -I$DEPS/rtmidi -I$DEPS/simde-0.8.2 -I$OBS/libobs -I$OBS/frontend/api $QTINC"
 DEF="-DQT_NO_DEBUG -DQT_CORE_LIB -DQT_GUI_LIB -DQT_WIDGETS_LIB"
 WARN="-Wno-quoted-include-in-framework-header -Wno-comma -w"
 
 objs=()
-for f in Mediaboard components/MediaControls components/SceneTree components/AbsoluteSlider \
-         components/SliderIgnorewheel dialogs/MediaEdit models/MediaData audio/BoardOutput audio/DeviceOutput midi/MidiControl PluginSettings; do
+for f in Mediaboard components/MediaControls components/BoardTabs components/MediaStrips components/SceneTree components/AbsoluteSlider \
+         components/SliderIgnorewheel dialogs/MediaEdit models/MediaData audio/BoardOutput audio/DeviceOutput midi/MidiControl PluginSettings FileJobs; do
   o=$B/$(basename $f).o
   clang++ -std=c++17 -O2 -fPIC $ARCH $INC $DEF $WARN -c $SRC/$f.cpp -o $o; objs+=$o
 done

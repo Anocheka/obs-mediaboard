@@ -11,6 +11,8 @@
 #include "plugin-support.h"
 
 #include "audio/BoardOutput.hpp"
+#include "components/MediaStrips.hpp"
+#include "FileJobs.hpp"
 #include "components/SceneTree.hpp"
 #include "components/MediaControls.hpp"
 #include "dialogs/MediaEdit.hpp"
@@ -22,13 +24,18 @@
 #include <QAction>
 #include <QButtonGroup>
 #include <QCheckBox>
+#include <QAbstractButton>
 #include <QCollator>
+#include <QtEndian>
+#include <QHelpEvent>
+#include <QColorDialog>
 #include <QHash>
 #include <QLabel>
 #include <QPainter>
 #include <QStandardPaths>
 #include <QTextLayout>
 #include <QToolButton>
+#include <QToolTip>
 #include <QWidgetAction>
 #include <QApplication>
 #include <QHBoxLayout>
@@ -64,6 +71,9 @@
 #include <QFileInfo>
 #include <QDir>
 #include <QDirIterator>
+#include <QEventLoop>
+#include <QPainterPath>
+#include <QProgressDialog>
 #include <QFileDialog>
 #include <QLineEdit>
 #include <QListWidget>
@@ -82,19 +92,78 @@
 #define QTStr(str) QString(obs_module_text(str))
 #define MainStr(str) QString(obs_frontend_get_locale_string(str))
 
+/* The buttons in the language of OBS: those of Qt are often in English. */
+static void translateButtons(QMessageBox &box)
+{
+	for (auto [which, text] : {std::pair{QMessageBox::Yes, "Yes"}, std::pair{QMessageBox::No, "No"},
+				   std::pair{QMessageBox::Cancel, "Cancel"}})
+		if (QAbstractButton *b = box.button(which))
+			b->setText(MainStr(text));
+}
+
+/* Wide enough for its title. Empty: nothing to do. */
+static QString askName(QWidget *parent, const QString &title, const QString &label, const QString &name)
+{
+	QPointer<QInputDialog> dialog = new QInputDialog(parent);
+	dialog->setWindowTitle(title);
+	dialog->setLabelText(label);
+	dialog->setTextValue(name);
+	dialog->setOkButtonText(MainStr("OK"));
+	dialog->setCancelButtonText(MainStr("Cancel"));
+	dialog->resize(std::max(320, dialog->fontMetrics().horizontalAdvance(title) + 160),
+		       dialog->sizeHint().height());
+	const QString text = dialog->exec() == QDialog::Accepted && dialog ? dialog->textValue().trimmed() : QString();
+	delete dialog;
+	return text;
+}
+
+static bool confirmed(QWidget *parent, const QString &title, const QString &text,
+		      QMessageBox::StandardButton preset = QMessageBox::NoButton)
+{
+	QPointer<QMessageBox> box =
+		new QMessageBox(QMessageBox::Question, title, text, QMessageBox::Yes | QMessageBox::No, parent);
+	box->setDefaultButton(preset);
+	translateButtons(*box);
+	const int answer = box->exec();
+	delete box; /* may be gone with its parent */
+	return answer == QMessageBox::Yes;
+}
+
 #define PRIMARY_CHANNEL 63
 #define LAST_CHANNEL 40
+#define LAST_AUDIO_CHANNEL 8 /* the tabs, under those of the boards */
 #define MAX_VOICES 8
 
-/* Volume bar shown over a sound after a long press: drag left/right to
- * change the volume (0-200 %), double click = 100 %, mouse wheel = +/-5 %. */
+/* A volume as a place on a line, like a fader: 0 dB in the middle, +18 dB at
+ * the end. */
+static constexpr double MostVolume = 7.943;
+
+static double volumePlace(double amplitude)
+{
+	return std::cbrt(std::clamp(amplitude / MostVolume, 0.0, 1.0));
+}
+
+static double volumeAt(double place)
+{
+	place = std::clamp(place, 0.0, 1.0);
+	/* Small magnet on 0 dB */
+	return std::fabs(place - volumePlace(1.0)) < 0.012 ? 1.0 : MostVolume * place * place * place;
+}
+
+static void showVolumeTip(double amplitude, QWidget *widget)
+{
+	QToolTip::showText(QCursor::pos() + QPoint(14, -34), PluginSettings::volumeText(amplitude), widget);
+}
+
+/* A long press on a media: a thin line at its bottom, its name can be read. */
 class VolumeOverlay : public QWidget {
 public:
-	std::function<void(int)> onChange;
+	std::function<void(double)> onChange;
 	std::function<void()> onInteract;
-	int value = 100;
+	double value = 1.0;
 	int dragX = 0;
-	int dragValue = 100;
+	double dragPlace = 0;
+	static constexpr int Height = 7;
 
 	VolumeOverlay(QWidget *parent) : QWidget(parent)
 	{
@@ -102,31 +171,32 @@ public:
 		setCursor(Qt::SizeHorCursor);
 	}
 
-	void setValue(int v, bool notify = true)
+	void setValue(double v)
 	{
-		v = std::clamp(v, 0, 200);
-		if (std::abs(v - 100) <= 2 && std::abs(value - 100) > 2)
-			v = 100; /* small magnet on 100 % */
-		if (v == value)
-			return;
 		value = v;
 		update();
-		if (notify && onChange)
+		if (onChange)
 			onChange(v);
+		showTip();
+	}
+
+	/* Under it: the name stays readable. */
+	void showTip()
+	{
+		QToolTip::showText(QPoint(QCursor::pos().x() - 20, mapToGlobal(QPoint(0, height())).y() - 10),
+				   PluginSettings::volumeText(value), this);
 	}
 
 	void beginDrag(int globalX)
 	{
 		dragX = globalX;
-		dragValue = value;
+		dragPlace = volumePlace(value);
 	}
 
 	void dragTo(int globalX)
 	{
-		/* The whole width of the bar = 200 %, relative to where the drag
-		 * started (no jump when the bar appears). */
-		double perPixel = 200.0 / std::max(60, width());
-		setValue(dragValue + (int)std::lround((globalX - dragX) * perPixel));
+		/* Relative to where the drag started: no jump. */
+		setValue(volumeAt(dragPlace + (double)(globalX - dragX) / std::max(160, width())));
 		if (onInteract)
 			onInteract();
 	}
@@ -136,39 +206,17 @@ protected:
 	{
 		QPainter p(this);
 		p.setRenderHint(QPainter::Antialiasing);
-
 		QRectF r = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
-		QColor accent = palette().color(QPalette::Highlight);
-		QColor bg = palette().color(QPalette::Base);
-		bg.setAlpha(250);
-
-		p.setPen(QPen(accent, 1));
-		p.setBrush(bg);
-		p.drawRoundedRect(r, 4, 4);
-
-		QRectF inner = r.adjusted(2, 2, -2, -2);
-		QRectF fill = inner;
-		fill.setWidth(inner.width() * value / 200.0);
-		QColor f = accent;
-		f.setAlpha(value > 100 ? 150 : 110);
 		p.setPen(Qt::NoPen);
-		p.setBrush(f);
-		p.drawRoundedRect(fill, 3, 3);
-
-		/* 100 % mark */
-		qreal x = inner.left() + inner.width() / 2.0;
-		QColor mark = palette().color(QPalette::Text);
-		mark.setAlpha(120);
-		p.setPen(QPen(mark, 1));
-		p.drawLine(QPointF(x, inner.top() + 1), QPointF(x, inner.top() + 4));
-		p.drawLine(QPointF(x, inner.bottom() - 4), QPointF(x, inner.bottom() - 1));
-
-		p.setPen(palette().color(QPalette::Text));
-		QString text = QString("%1  %2 %").arg(QString(obs_module_text("SoundVolume"))).arg(value);
-		QFontMetrics fm(font());
-		if (fm.horizontalAdvance(text) > inner.width() - 4)
-			text = QString("%1 %").arg(value);
-		p.drawText(inner, Qt::AlignCenter, text);
+		p.setBrush(QColor(20, 20, 22, 235));
+		p.drawRoundedRect(r, 3, 3);
+		QRectF fill = r.adjusted(1.5, 1.5, -1.5, -1.5);
+		const double whole = fill.width();
+		fill.setWidth(whole * volumePlace(value));
+		p.setBrush(QColor(0xE8, 0xE8, 0xEA));
+		p.drawRoundedRect(fill, 2, 2);
+		const double x = r.left() + 2 + whole * volumePlace(1.0); /* 0 dB */
+		p.fillRect(QRectF(x, r.top(), 1, r.height()), QColor(0x8C, 0x8C, 0x92));
 	}
 
 	void mousePressEvent(QMouseEvent *e) override
@@ -186,7 +234,7 @@ protected:
 
 	void mouseDoubleClickEvent(QMouseEvent *) override
 	{
-		setValue(100);
+		setValue(1.0);
 		if (onInteract)
 			onInteract();
 	}
@@ -195,7 +243,7 @@ protected:
 	{
 		int delta = e->angleDelta().y() != 0 ? e->angleDelta().y() : e->angleDelta().x();
 		if (delta != 0)
-			setValue(value + (delta > 0 ? 5 : -5));
+			setValue(volumeAt(volumePlace(value) + (delta > 0 ? 0.03 : -0.03)));
 		if (onInteract)
 			onInteract();
 		e->accept();
@@ -215,20 +263,13 @@ static bool isImageFile(const QString &path)
 	return images.contains(QFileInfo(path).suffix().toLower());
 }
 
-/* Video formats that (in practice) have no transparency. */
-/* Lengths already read, in ms (0: none), with the date of the file. */
-struct MediaLength {
-	qint64 modified = 0;
-	int64_t length = 0;
-	bool seekable = true;
-};
-static QHash<QString, MediaLength> lengthCache;
-
 /* Group rows linked to a folder */
 enum {
 	FolderRole = Qt::UserRole + 100,
 	FolderAutoRole,
 	FolderKnownRole, /* files already seen */
+	TabRole,         /* tab of a media or of a group */
+	ImageTimeRole,   /* seconds of a picture when the group plays, 0: default */
 };
 
 static bool isSupportedFile(const QString &path)
@@ -238,12 +279,21 @@ static bool isSupportedFile(const QString &path)
 	return formats.contains(QFileInfo(path).suffix().toLower());
 }
 
+/* Video formats that (in practice) have no transparency. */
 static bool isOpaqueVideo(const QString &path)
 {
 	static const QStringList formats = {"mp4",  "m4v", "mkv",  "avi", "ts", "mts",
 					    "m2ts", "mpg", "mpeg", "wmv", "flv"};
 	return formats.contains(QFileInfo(path).suffix().toLower());
 }
+
+/* Lengths already read, in ms (0: none), with the date of the file. */
+struct MediaLength {
+	qint64 modified = 0;
+	int64_t length = 0;
+	bool seekable = true;
+};
+static QHash<QString, MediaLength> lengthCache;
 
 namespace {
 /* The whole line can be clicked, not only the text. */
@@ -253,6 +303,35 @@ public:
 
 protected:
 	bool hitButton(const QPoint &pos) const override { return rect().contains(pos); }
+};
+
+/* Painted here: a theme can give any button a height of its own. */
+class ColorSquare : public QAbstractButton {
+public:
+	ColorSquare(const QColor &color_, bool chosen_, QWidget *parent)
+		: QAbstractButton(parent),
+		  color(color_),
+		  chosen(chosen_)
+	{
+		setFixedSize(24, 24);
+		setCursor(Qt::PointingHandCursor);
+	}
+	QSize sizeHint() const override { return QSize(24, 24); }
+
+protected:
+	void paintEvent(QPaintEvent *) override
+	{
+		QPainter p(this);
+		p.setRenderHint(QPainter::Antialiasing);
+		QRectF r = QRectF((width() - 24) / 2.0, (height() - 24) / 2.0, 24, 24).adjusted(1, 1, -1, -1);
+		p.setPen(chosen || underMouse() ? QPen(Qt::white, 2) : QPen(Qt::NoPen));
+		p.setBrush(color);
+		p.drawRoundedRect(r, 4, 4);
+	}
+
+private:
+	QColor color;
+	bool chosen;
 };
 
 /* A click inside a menu, but on nothing to choose, doesn't close it. */
@@ -297,12 +376,12 @@ Mediaboard *primaryBoard()
 }
 
 /* Each mediaboard has its own output channel (63 for the first one). */
-int allocateChannel()
+int allocateChannel(int first, int last)
 {
-	for (int ch = PRIMARY_CHANNEL - 1; ch >= LAST_CHANNEL; ch--) {
+	for (int ch = first; ch >= last; ch--) {
 		bool used = false;
 		for (Mediaboard *b : boards) {
-			if (b->outputChannel == ch)
+			if (b->usesChannel(ch))
 				used = true;
 		}
 		if (used)
@@ -321,7 +400,7 @@ int allocateChannel()
 
 Mediaboard *createBoard(const QString &id, const QString &name)
 {
-	int channel = allocateChannel();
+	int channel = allocateChannel(PRIMARY_CHANNEL - 1, LAST_CHANNEL);
 	if (channel < 0)
 		return nullptr;
 
@@ -341,11 +420,8 @@ void addBoardInteractive()
 	QMainWindow *window = static_cast<QMainWindow *>(obs_frontend_get_main_window());
 
 	QString suggestion = QTStr("Mediaboard") + " " + QString::number((int)Mediaboard::all().size() + 1);
-	bool ok = false;
-	QString name = QInputDialog::getText(window, QTStr("NewBoard.Title"), QTStr("NewBoard.Text"), QLineEdit::Normal,
-					     suggestion, &ok)
-			       .trimmed();
-	if (!ok || name.isEmpty())
+	const QString name = askName(window, QTStr("NewBoard.Title"), QTStr("NewBoard.Text"), suggestion);
+	if (name.isEmpty())
 		return;
 
 	BPtr<char> uuid = os_generate_uuid();
@@ -400,9 +476,35 @@ static void removeLegacyFilter(obs_source_t *src, const char *name)
 	}
 }
 
+/* Stops every mediaboard, at once. */
+static obs_hotkey_id stopAllHotkey = OBS_INVALID_HOTKEY_ID;
+static const char *const StopAllHotkeyKey = "mediaboard_stop_all_hotkey";
+
+static void registerStopAllHotkey()
+{
+	stopAllHotkey = obs_hotkey_register_frontend(
+		"Mediaboard.StopAll", QT_TO_UTF8(QTStr("StopAllHotkey")),
+		[](void *, obs_hotkey_id, obs_hotkey_t *, bool pressed) {
+			if (pressed)
+				QMetaObject::invokeMethod(qApp, []() {
+					for (Mediaboard *b : boards)
+						b->remoteCommand("StopAll", nullptr, -1);
+				});
+		},
+		nullptr);
+}
+
 void onSave(obs_data_t *saveData, bool saving, void *)
 {
 	Mediaboard *primary = primaryBoard();
+
+	if (saving) {
+		OBSDataArrayAutoRelease keys = obs_hotkey_save(stopAllHotkey);
+		obs_data_set_array(saveData, StopAllHotkeyKey, keys);
+	} else if (OBSDataArrayAutoRelease keys = obs_data_get_array(saveData, StopAllHotkeyKey)) {
+		/* A collection made before: the keys stay. */
+		obs_hotkey_load(stopAllHotkey, keys);
+	}
 
 	if (saving) {
 		if (primary)
@@ -516,6 +618,7 @@ void onEvent(enum obs_frontend_event event, void *)
 		removeStaleShownScenes();
 		for (Mediaboard *b : list)
 			b->createSource();
+		Mediaboard::checkMissingFiles();
 		break;
 	case OBS_FRONTEND_EVENT_SCENE_CHANGED:
 		for (Mediaboard *b : list)
@@ -531,6 +634,12 @@ void onEvent(enum obs_frontend_event event, void *)
 				b->destroyBoard();
 			}
 		}
+		break;
+	case OBS_FRONTEND_EVENT_EXIT:
+		/* The last event: nothing of ours may be called after it. */
+		obs_frontend_remove_save_callback(onSave, nullptr);
+		obs_frontend_remove_event_callback(onEvent, nullptr);
+		obs_hotkey_unregister(stopAllHotkey);
 		break;
 	default:
 		break;
@@ -686,13 +795,109 @@ Mediaboard::Mediaboard(const QString &id, const QString &name, int channel, QWid
 
 	ui->setupUi(this);
 	ui->list->SetGridMode(true);
+	ui->list->mediaOf = [this](const QModelIndex &index, QString *path, qint64 *start, qint64 *end, int *indent) {
+		MediaObj *obj = MediaObj::findByUUID(index.data(Qt::UserRole).toString());
+		if (!obj)
+			return false;
+		*path = obj->getPath();
+		*start = obj->getTrimStart();
+		*end = obj->getTrimEnd();
+		*indent = MediaRenameDelegate::indentFor(index, false);
+		return true;
+	};
+	connect(ui->list, &SceneTree::sizesChanged, this, [this](int strip, int pad) {
+		cfg().stripHeight = strip;
+		cfg().padWidth = pad;
+	});
 	ui->mediaControls->SetSource(nullptr);   /* idle state from the start */
 	ui->mediaControls->SetBarVisible(false); /* only the seek bar, for some media */
 	ui->mediaControls->SetSliderVisible(false);
 	timeLabel = new QLabel(this);
 	timeLabel->setContentsMargins(6, 0, 0, 0);
+	/* The tabs, and the button that adds one */
+	tabBar = new BoardTabs(ui->list, this);
+	tabRow = new QWidget(this);
+	QHBoxLayout *tabLayout = new QHBoxLayout(tabRow);
+	tabLayout->setContentsMargins(2, 0, 2, 0);
+	tabLayout->setSpacing(2);
+	tabView = new BoardTabsView(tabBar, tabRow);
+	tabLayout->addWidget(tabView);
+	/* Not enough room for all the tabs: a list of the others. */
+	tabList = new QToolButton(tabRow);
+	tabList->setText(QString(QChar(0xBB)));
+	tabList->setAutoRaise(true);
+	tabList->setFocusPolicy(Qt::NoFocus);
+	tabList->setStyleSheet(
+		"QToolButton { padding: 0 6px; margin: 0; min-width: 12px; min-height: 0; border: none; }");
+	tabList->hide();
+	tabLayout->addWidget(tabList);
+	connect(tabList, &QToolButton::clicked, this, [this]() {
+		QMenu menu(this);
+		for (int i = 0; i < tabs.size(); i++) {
+			QString id = tabs[i].id;
+			if (!tabView->shows(i))
+				menu.addAction(QString(tabs[i].name).replace("&", "&&"), this,
+					       [this, id]() { showTab(id); });
+		}
+		menu.exec(tabList->mapToGlobal(QPoint(0, tabList->height())));
+	});
+	connect(
+		tabView, &BoardTabsView::overflowChanged, tabList,
+		[this](bool) {
+			/* As if the button was not there, or it would come and go. */
+			tabList->setVisible(tabBar->width() > tabRow->width() - 36);
+		},
+		Qt::QueuedConnection);
+	QToolButton *plus = new QToolButton(tabRow);
+	plus->setText("+");
+	plus->setToolTip(QTStr("AddTab"));
+	plus->setAutoRaise(true);
+	plus->setFocusPolicy(Qt::NoFocus);
+	plus->setStyleSheet("QToolButton { padding: 0 7px; margin: 0; min-width: 12px; min-height: 0; border: none; "
+			    "font-weight: bold; }");
+	tabLayout->addWidget(plus);
+	tabLayout->addStretch(1);
+	ui->verticalLayout->insertWidget(0, tabRow);
+	connect(plus, &QToolButton::clicked, this, &Mediaboard::addTab);
+	tabBar->canLeave = [this]() {
+		return tabs.size() > 1 || std::any_of(boards.begin(), boards.end(),
+						      [this](Mediaboard *b) { return b != this && !b->deleted; });
+	};
+	connect(tabBar, &QTabBar::currentChanged, this, [this](int i) {
+		if (i >= 0 && i < tabs.size())
+			showTab(tabs[i].id);
+	});
+	connect(tabBar, &QTabBar::tabMoved, this, [this](int from, int to) {
+		tabs.move(from, to);
+		updateTabs();
+		normalizeGroups();
+		applyStacking();
+	});
+	connect(tabBar, &BoardTabs::renamed, this, [this](int i, const QString &name) {
+		if (i < tabs.size())
+			tabs[i].name = name;
+		updateTabs();
+	});
+	connect(tabBar, &BoardTabs::muteClicked, this, [this](int i) {
+		auto st = i < tabs.size() ? strips.find(tabs[i].id) : strips.end();
+		if (st == strips.end())
+			return;
+		obs_source_set_muted(st->second->source, !obs_source_muted(st->second->source));
+		updateToolbarIcons();
+		updateTabMarks();
+	});
+	connect(tabBar, &BoardTabs::mediaDropped, this, [this](int i) {
+		if (i < tabs.size())
+			moveToTab(selectedRows(), tabs[i].id);
+	});
+	connect(tabBar, &QWidget::customContextMenuRequested, this, [this](const QPoint &pos) {
+		int i = tabBar->tabAt(pos);
+		if (i >= 0)
+			showTabMenu(i, tabBar->mapToGlobal(pos));
+	});
+	loadTabs(nullptr, TabSettings());
+
 	addToolbarMenus();
-	timeAction = ui->toolbar->addWidget(timeLabel);
 
 	for (QAction *x : ui->toolbar->actions()) {
 		QWidget *temp = ui->toolbar->widgetForAction(x);
@@ -748,8 +953,7 @@ Mediaboard::Mediaboard(const QString &id, const QString &name, int channel, QWid
 		addButton->setStyleSheet("QToolButton::menu-indicator { image: none; width: 0px; }");
 	}
 
-	/* "N sounds playing" indicator + stop all, shown when several sounds
-	 * play at the same time. */
+	/* On the right: what is particular now. */
 	QWidget *spacer = new QWidget(ui->toolbar);
 	spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
 	spacerAction = ui->toolbar->addWidget(spacer);
@@ -759,48 +963,80 @@ Mediaboard::Mediaboard(const QString &id, const QString &name, int channel, QWid
 	playingLabelAction = ui->toolbar->addWidget(playingLabel);
 	playingLabelAction->setVisible(false);
 
-	stopAllAction = new QAction(QString::fromUtf8("\u23F9"), this);
-	stopAllAction->setToolTip(QTStr("StopAll"));
-	connect(stopAllAction, &QAction::triggered, this, &Mediaboard::stopAll);
-	ui->toolbar->addAction(stopAllAction);
-	QToolButton *stopAllTb = qobject_cast<QToolButton *>(ui->toolbar->widgetForAction(stopAllAction));
-	if (stopAllTb) {
-		stopAllTb->setToolButtonStyle(Qt::ToolButtonTextOnly);
-		stopAllTb->installEventFilter(this);
-		stopAllButton = stopAllTb;
-	}
-	stopAllAction->setVisible(false);
+	/* "> 4": how many are playing. Under the mouse, a click stops them all. */
+	counter = new QWidget(ui->toolbar);
+	counter->setObjectName("mediaboardCounter");
+	counter->setAttribute(Qt::WA_StyledBackground);
+	counter->setAttribute(Qt::WA_Hover);
+	counter->setStyleSheet("#mediaboardCounter { border-radius: 4px; }"
+			       "#mediaboardCounter:hover { background: rgba(128, 128, 128, 90); }");
+	counter->installEventFilter(this);
+	QHBoxLayout *counterLayout = new QHBoxLayout(counter);
+	counterLayout->setContentsMargins(6, 4, 6, 4);
+	counterLayout->setSpacing(4);
+	countIcon = new QLabel(counter);
+	countLabel = new QLabel(counter);
+	counterLayout->addWidget(countIcon);
+	counterLayout->addWidget(countLabel);
+	countAction = ui->toolbar->addWidget(counter);
+	countAction->setVisible(false);
+
+	auto transport = [this](auto &&clicked) {
+		QAction *action = ui->toolbar->addAction(QString());
+		connect(action, &QAction::triggered, this, clicked);
+		if (QToolButton *b = qobject_cast<QToolButton *>(ui->toolbar->widgetForAction(action)))
+			b->setToolButtonStyle(Qt::ToolButtonIconOnly);
+		return action;
+	};
+	/* At the end: they never move when the count appears. */
+	timeAction = ui->toolbar->addWidget(timeLabel);
+	playPauseAction = transport([this]() { transportClicked(false); });
+	stopAction = transport([this]() { transportClicked(true); });
 
 	/* The playback bar controls the selected sound (left click = play +
 	 * select, right click = select only). */
 	connect(ui->list, &QListWidget::currentItemChanged, this, [this]() {
-		selectionChangedAt = QDateTime::currentMSecsSinceEpoch();
 		/* A playhead placed earlier is not kept for later: a hotkey would
 		 * start the media in the middle. */
 		MediaObj *now = getCurrentMediaObj();
 		for (auto it = cues.begin(); it != cues.end();)
 			it = (!now || it.key() != now->getUUID()) ? cues.erase(it) : ++it;
-		updateSeekBar();
+		updateProgress();
 		bindControls();
 	});
 	connect(ui->mediaControls, &MediaControls::idleSeek, this, [this](qint64 ms) {
 		if (MediaObj *obj = getCurrentMediaObj()) {
-			cues[obj->getUUID()] = ms;
-			updateSeekBar();
+			setCue(obj, ms);
 		}
 	});
+	ui->mediaControls->seekTo = [this](obs_source_t *src, int64_t ms) {
+		seekTo(src, ms);
+	};
+	ui->mediaControls->timeOf = [this](obs_source_t *src) {
+		return shownTime(src);
+	};
 	connect(ui->mediaControls, &MediaControls::playRequested, this, [this]() { play(getCurrentMediaObj()); });
 
 	/* Click-select mode: a double click starts the sound. */
 	connect(ui->list, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem *item) {
-		if (!clickSelectMode || !doubleClickToggle || !item ||
+		/* On a group: the same, for the whole group. */
+		if (item && isGroupItem(item)) {
+			if (!cfg().doubleClickToggle || item->data(MediaRenameDelegate::StillRole).toBool() ||
+			    (QApplication::keyboardModifiers() &
+			     (Qt::ShiftModifier | Qt::ControlModifier | Qt::MetaModifier)))
+				return;
+			rowControlClicked(ui->list->row(item),
+					  !groupRuns.contains(item->text()) ? MediaRenameDelegate::PartPlay
+					  : cfg().doubleClickPause          ? MediaRenameDelegate::PartIcon
+									    : MediaRenameDelegate::PartStop);
+			return;
+		}
+		if (!cfg().clickSelectMode || !cfg().doubleClickToggle || !item ||
 		    (QApplication::keyboardModifiers() & (Qt::ShiftModifier | Qt::ControlModifier | Qt::MetaModifier)))
 			return;
-		pendingSeekTimer.stop();
-		lastDoubleClickAt = QDateTime::currentMSecsSinceEpoch();
 		/* Double click: start the sound, or stop / pause it if it plays. */
 		MediaObj *obj = MediaObj::findByUUID(item->data(Qt::UserRole).toString());
-		obs_source_t *src = obj && doubleClickPause ? sourceForUuid(obj->getUUID()) : nullptr;
+		obs_source_t *src = obj && cfg().doubleClickPause ? sourceForUuid(obj->getUUID()) : nullptr;
 		obs_media_state state = src && !isStillSource(src) ? obs_source_media_get_state(src)
 								   : OBS_MEDIA_STATE_NONE;
 		if (state == OBS_MEDIA_STATE_PLAYING || state == OBS_MEDIA_STATE_PAUSED)
@@ -808,8 +1044,6 @@ Mediaboard::Mediaboard(const QString &id, const QString &name, int channel, QWid
 		else
 			toggle(obj);
 	});
-	pendingSeekTimer.setSingleShot(true);
-	connect(&pendingSeekTimer, &QTimer::timeout, this, [this]() { doSeek(pendingSeekUuid, pendingSeekFraction); });
 	ui->list->setMouseTracking(true);
 
 	/* Long press on a sound: volume bar over it. */
@@ -827,6 +1061,7 @@ Mediaboard::Mediaboard(const QString &id, const QString &name, int channel, QWid
 	});
 	connect(ui->list->verticalScrollBar(), &QScrollBar::valueChanged, this, &Mediaboard::hideVolumeOverlay);
 
+	connect(&MediaStrips::instance(), &MediaStrips::factsReady, this, &Mediaboard::factsReady);
 	connect(&progressTimer, &QTimer::timeout, this, &Mediaboard::updateProgress);
 	progressTimer.start(100);
 
@@ -848,7 +1083,8 @@ Mediaboard::Mediaboard(const QString &id, const QString &name, int channel, QWid
 				lengthTimer.stop();
 				if (lengthSort) {
 					lengthSort = false;
-					sortMedia(lengthGroup, SortKey::Length);
+					if (lengthTab == currentTab)
+						sortMedia(lengthGroup, SortKey::Length);
 				}
 				return;
 			}
@@ -898,7 +1134,8 @@ Mediaboard::~Mediaboard()
 {
 	progressTimer.stop();
 	undoTimer.stop();
-	listeners.clear();
+	while (!strips.empty())
+		dropStrip(strips.begin()->first, false);
 	lengthTimer.stop();
 	lengthProbes.clear();
 	clearVoices();
@@ -909,16 +1146,9 @@ void Mediaboard::setBoardName(const QString &name)
 {
 	boardName = name;
 
-	if (QDockWidget *dock = qobject_cast<QDockWidget *>(parentWidget()))
-		dock->setWindowTitle(name);
+	updateTitle();
 
-	/* Keep the names of the sources in step (extra mediaboards only: the
-	 * first one keeps the name the user may already rely on). */
-	if (!boardId.isEmpty() && !obs_obj_invalid(source)) {
-		QString wanted = QTStr("Mediaboard") + " - " + name;
-		if (wanted != obs_source_get_name(source))
-			obs_source_set_name(source, QT_TO_UTF8(uniqueSourceName(wanted)));
-	}
+	syncStrips();
 
 	if (shownScene) {
 		obs_source_t *ss = obs_scene_get_source(shownScene);
@@ -972,13 +1202,23 @@ bool Mediaboard::remoteCommand(const QString &command, MediaObj *obj, int percen
 	if (!obj) {
 		if (obs_obj_invalid(source))
 			return false;
-		if (command == "BoardVolume")
-			setBoardVolume(percent);
-		else if (command == "BoardMute")
-			obs_source_set_muted(source, !obs_source_muted(source));
-		else if (command == "Monitoring")
-			setMonitoring(!monitoring());
-		else
+		/* From afar: all the tabs. */
+		if (command == "BoardVolume") {
+			for (auto &st : strips)
+				obs_source_set_volume(st.second->source, percent / 100.0f);
+		} else if (command == "BoardMute") {
+			bool mute = std::any_of(strips.begin(), strips.end(),
+						[](const auto &st) { return !obs_source_muted(st.second->source); });
+			for (auto &st : strips)
+				obs_source_set_muted(st.second->source, mute);
+		} else if (command == "Monitoring") {
+			bool on = std::none_of(tabs.begin(), tabs.end(), [this](const BoardTabs::Tab &tab) {
+				return tabSettings[tab.id].listen;
+			});
+			for (const BoardTabs::Tab &tab : tabs)
+				tabSettings[tab.id].listen = on;
+			routeNow();
+		} else
 			return false;
 		updateToolbarIcons();
 		return true;
@@ -1036,6 +1276,9 @@ void Mediaboard::describe(obs_data_t *out)
 		obs_data_set_string(d, "uuid", QT_TO_UTF8(obj->getUUID()));
 		obs_data_set_bool(d, "loop", obj->loopEnabled());
 		obs_data_set_string(d, "group", QT_TO_UTF8(group));
+		for (const BoardTabs::Tab &tab : tabs)
+			if (tab.id == item->data(TabRole).toString())
+				obs_data_set_string(d, "tab", QT_TO_UTF8(tab.name));
 		obs_data_set_string(d, "state", state);
 		obs_data_array_push_back(sounds, d);
 	}
@@ -1060,9 +1303,137 @@ static QString freeFile(const QString &folder, const QString &name)
 	return file;
 }
 
-bool Mediaboard::exportBoard()
+/* Leaves only these tabs in a saved board, with their media and groups. */
+static void keepTabs(obs_data_t *board, const QStringList &ids)
 {
-	QString suggestion = QDir::home().filePath(fileName(boardName) + ".mediaboard");
+	auto kept = [&](obs_data_t *data, const char *key) {
+		return ids.contains(QT_UTF8(obs_data_get_string(data, key)));
+	};
+	OBSDataArrayAutoRelease tabs = obs_data_get_array(board, "tabs");
+	OBSDataArrayAutoRelease newTabs = obs_data_array_create();
+	for (size_t i = 0; i < obs_data_array_count(tabs); i++) {
+		OBSDataAutoRelease tab = obs_data_array_item(tabs, i);
+		if (kept(tab, "id"))
+			obs_data_array_push_back(newTabs, tab);
+	}
+
+	OBSDataArrayAutoRelease media = obs_data_get_array(board, "mediaboard_array");
+	OBSDataArrayAutoRelease newMedia = obs_data_array_create();
+	std::vector<bool> loose; /* media without group: stays or not */
+	for (size_t i = 0; i < obs_data_array_count(media); i++) {
+		OBSDataAutoRelease m = obs_data_array_item(media, i);
+		bool stays = kept(m, "tab");
+		if (!*obs_data_get_string(m, "group"))
+			loose.push_back(stays);
+		if (stays)
+			obs_data_array_push_back(newMedia, m);
+	}
+
+	OBSDataArrayAutoRelease groups = obs_data_get_array(board, "groups");
+	OBSDataArrayAutoRelease newGroups = obs_data_array_create();
+	for (size_t i = 0; i < obs_data_array_count(groups); i++) {
+		OBSDataAutoRelease g = obs_data_array_item(groups, i);
+		if (!kept(g, "tab"))
+			continue;
+		size_t before = std::min((size_t)obs_data_get_int(g, "ungrouped_before"), loose.size());
+		obs_data_set_int(g, "ungrouped_before",
+				 std::count(loose.begin(), loose.begin() + (ptrdiff_t)before, true));
+		obs_data_array_push_back(newGroups, g);
+	}
+
+	/* The board itself has the settings of its first tab. */
+	if (obs_data_array_count(newTabs)) {
+		OBSDataAutoRelease first = obs_data_array_item(newTabs, 0);
+		OBSDataAutoRelease settings = obs_data_create();
+		obs_data_apply(settings, first);
+		OBSDataAutoRelease mixer = obs_data_get_obj(settings, "mixer");
+		for (const char *key : {"id", "name", "color", "mixer"})
+			obs_data_erase(settings, key);
+		obs_data_apply(board, settings);
+		if (mixer) {
+			OBSDataAutoRelease copy = obs_data_create();
+			obs_data_apply(copy, mixer);
+			obs_data_set_string(copy, "id", "ffmpeg_source");
+			obs_data_set_string(copy, "versioned_id", "ffmpeg_source");
+			obs_data_set_obj(board, "mediaboard_source", copy);
+		}
+		OBSDataAutoRelease sorts = obs_data_get_obj(board, "sorts");
+		if (sorts) {
+			obs_data_erase(sorts, " ");
+			if (obs_data_get_int(first, "sort") >= 0)
+				obs_data_set_int(sorts, " ", obs_data_get_int(first, "sort"));
+		}
+	}
+	obs_data_set_array(board, "tabs", newTabs);
+	obs_data_set_array(board, "mediaboard_array", newMedia);
+	obs_data_set_array(board, "groups", newGroups);
+}
+
+/* A box for each tab; OK needs one at least. */
+class TabBoxes {
+public:
+	TabBoxes(QVBoxLayout *layout, QWidget *parent, int indent = 0)
+	{
+		column = new QVBoxLayout();
+		column->setContentsMargins(indent, 0, 0, 0);
+		layout->addLayout(column);
+		owner = parent;
+	}
+	void add(const QString &id, const QString &name)
+	{
+		QCheckBox *box = new QCheckBox(QString(name).replace("&", "&&"), owner);
+		box->setChecked(true);
+		column->addWidget(box);
+		boxes.emplace_back(box, id);
+	}
+	QStringList chosen() const
+	{
+		QStringList ids;
+		for (auto &b : boxes)
+			if (b.first->isChecked())
+				ids << b.second;
+		return ids;
+	}
+	void require(QPushButton *ok) const
+	{
+		for (auto &b : boxes)
+			QObject::connect(b.first, &QCheckBox::toggled, ok,
+					 [ok, copy = *this]() { ok->setEnabled(!copy.chosen().isEmpty()); });
+	}
+	std::vector<std::pair<QCheckBox *, QString>> boxes;
+
+private:
+	QVBoxLayout *column;
+	QWidget *owner;
+};
+
+/* Without a list of tabs: asks which ones, when there are several. */
+bool Mediaboard::exportBoard(const QStringList &tabs_)
+{
+	QStringList ids = tabs_;
+	if (ids.isEmpty() && tabs.size() > 1) {
+		QDialog dialog(this);
+		dialog.setWindowTitle(QTStr("ExportBoard"));
+		QVBoxLayout *layout = new QVBoxLayout(&dialog);
+		layout->addWidget(new QLabel(QTStr("Export.Tabs"), &dialog));
+		TabBoxes boxes(layout, &dialog);
+		for (const BoardTabs::Tab &tab : tabs)
+			boxes.add(tab.id, tab.name);
+		QDialogButtonBox *buttons =
+			new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+		connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+		connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+		boxes.require(buttons->button(QDialogButtonBox::Ok));
+		layout->addWidget(buttons);
+		if (dialog.exec() != QDialog::Accepted)
+			return false;
+		ids = boxes.chosen();
+	}
+
+	QString name = boardName;
+	if (ids.size() == 1 && tabs.size() > 1)
+		name += " - " + tabs.value(tabIndex(ids.first())).name;
+	QString suggestion = QDir::home().filePath(fileName(name) + ".mediaboard");
 	QString file = QFileDialog::getSaveFileName(this, QTStr("ExportBoard"), suggestion,
 						    QTStr("BoardFile") + " (*.mediaboard)");
 	if (file.isEmpty())
@@ -1070,13 +1441,13 @@ bool Mediaboard::exportBoard()
 	if (!file.endsWith(".mediaboard", Qt::CaseInsensitive))
 		file += ".mediaboard";
 
-	if (writeBoard(file))
+	if (writeBoard(file, QString(), ids))
 		return true;
 	QMessageBox::warning(this, QTStr("ExportBoard"), QTStr("Import.Failed"));
 	return false;
 }
 
-bool Mediaboard::writeBoard(const QString &file, const QString &collection)
+bool Mediaboard::writeBoard(const QString &file, const QString &collection, const QStringList &ids)
 {
 	OBSDataAutoRelease board = obs_data_create();
 	save(board.Get());
@@ -1085,6 +1456,10 @@ bool Mediaboard::writeBoard(const QString &file, const QString &collection)
 
 	QDir base = QFileInfo(file).absoluteDir();
 	migrateLegacyKeys(board);
+	/* So that an import makes tabs of them, even of a single one. */
+	obs_data_set_bool(board, "as_tabs", tabs.size() > 1);
+	if (!ids.isEmpty() && ids.size() < tabs.size())
+		keepTabs(board, ids);
 	OBSDataArrayAutoRelease media = obs_data_get_array(board, "mediaboard_array");
 	for (size_t i = 0; i < obs_data_array_count(media); i++) {
 		OBSDataAutoRelease m = obs_data_array_item(media, i);
@@ -1110,6 +1485,7 @@ void Mediaboard::exportSeveral()
 	dialog.setWindowTitle(QTStr("ExportBoards"));
 	QVBoxLayout *layout = new QVBoxLayout(&dialog);
 	std::vector<std::pair<QCheckBox *, QPointer<Mediaboard>>> boxes;
+	std::vector<TabBoxes> tabBoxes;
 	for (Mediaboard *b : all()) {
 		/* Closed with its cross: still there, in the Docks menu. */
 		QDockWidget *dock = qobject_cast<QDockWidget *>(b->parentWidget());
@@ -1119,6 +1495,15 @@ void Mediaboard::exportSeveral()
 		box->setChecked(open);
 		layout->addWidget(box);
 		boxes.emplace_back(box, b);
+		tabBoxes.emplace_back(layout, &dialog, 24);
+		if (b->tabs.size() < 2)
+			continue;
+		for (const BoardTabs::Tab &tab : b->tabs) {
+			tabBoxes.back().add(tab.id, tab.name);
+			QCheckBox *one = tabBoxes.back().boxes.back().first;
+			one->setEnabled(open);
+			connect(box, &QCheckBox::toggled, one, &QWidget::setEnabled);
+		}
 	}
 	QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
 	connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
@@ -1128,21 +1513,26 @@ void Mediaboard::exportSeveral()
 		return;
 
 	QList<Mediaboard *> chosen;
-	for (auto &b : boxes)
-		if (b.first->isChecked() && b.second)
-			chosen << b.second.data();
+	QList<QStringList> chosenTabs;
+	for (size_t i = 0; i < boxes.size(); i++) {
+		QStringList ids = tabBoxes[i].chosen();
+		if (!boxes[i].first->isChecked() || !boxes[i].second || (ids.isEmpty() && !tabBoxes[i].boxes.empty()))
+			continue;
+		chosen << boxes[i].second.data();
+		chosenTabs << ids;
+	}
 	if (chosen.isEmpty())
 		return;
 	if (chosen.size() == 1) {
-		chosen.first()->exportBoard();
+		chosen.first()->exportBoard(chosenTabs.first());
 		return;
 	}
 	QString folder = QFileDialog::getExistingDirectory(window, QTStr("ExportBoards"), QDir::homePath());
 	if (folder.isEmpty())
 		return;
-	for (Mediaboard *b : chosen) {
-		QString file = freeFile(folder, fileName(b->boardName));
-		if (!b->writeBoard(file)) {
+	for (int i = 0; i < chosen.size(); i++) {
+		QString file = freeFile(folder, fileName(chosen[i]->boardName));
+		if (!chosen[i]->writeBoard(file, QString(), chosenTabs[i])) {
 			QMessageBox::warning(window, QTStr("ExportBoards"), QTStr("Import.Failed"));
 			return;
 		}
@@ -1234,7 +1624,7 @@ void Mediaboard::showTrash()
 			}
 	});
 	connect(erase, &QPushButton::clicked, &dialog, [=, &dialog]() {
-		if (QMessageBox::question(&dialog, QTStr("EmptyTrash"), QTStr("EmptyTrash.Text")) != QMessageBox::Yes)
+		if (!confirmed(&dialog, QTStr("EmptyTrash"), QTStr("EmptyTrash.Text")))
 			return;
 		for (const QString &file : chosen())
 			QFile::remove(file);
@@ -1264,6 +1654,37 @@ void Mediaboard::importBoard()
 						    QTStr("BoardFile") + " (*.mediaboard *.json)");
 	if (!file.isEmpty())
 		importFile(file, false);
+}
+
+/* By name in lower case, the first one found. */
+QHash<QString, QString> Mediaboard::filesUnder(const QString &folder)
+{
+	struct Search {
+		QHash<QString, QString> found;
+		std::atomic<bool> cancelled{false};
+	};
+	auto search = std::make_shared<Search>();
+	QProgressDialog progress(QTStr("SearchingFiles"), QString(), 0, 0, this);
+	progress.setCancelButtonText(MainStr("Cancel"));
+	progress.setWindowModality(Qt::WindowModal);
+	progress.setMinimumDuration(400);
+	progress.setValue(0);
+	QEventLoop loop;
+	connect(&progress, &QProgressDialog::canceled, &progress, [search]() { search->cancelled = true; });
+	FileJobs::post(
+		&loop,
+		[folder, search]() {
+			QDirIterator it(folder, QDir::Files, QDirIterator::Subdirectories);
+			for (int n = 0; n < 200000 && it.hasNext() && !search->cancelled && !FileJobs::stopping();
+			     n++) {
+				QString path = it.next(), key = it.fileName().toLower();
+				if (!search->found.contains(key))
+					search->found.insert(key, path);
+			}
+		},
+		[&loop]() { loop.quit(); });
+	loop.exec(QEventLoop::AllEvents);
+	return search->found;
 }
 
 void Mediaboard::importFile(const QString &file, bool asNewBoard)
@@ -1297,21 +1718,10 @@ void Mediaboard::importFile(const QString &file, bool asNewBoard)
 	}
 
 	if (!missing.empty()) {
-		auto answer = QMessageBox::question(this, QTStr("ImportBoard"),
-						    QTStr("Import.Missing").arg((int)missing.size()),
-						    QMessageBox::Yes | QMessageBox::No);
-		if (answer == QMessageBox::Yes) {
+		if (confirmed(this, QTStr("ImportBoard"), QTStr("Import.Missing").arg((int)missing.size()))) {
 			QString folder = QFileDialog::getExistingDirectory(this, QTStr("ImportBoard"), base.path());
 			if (!folder.isEmpty()) {
-				QHash<QString, QString> found;
-				QDirIterator it(folder, QDir::Files, QDirIterator::Subdirectories);
-				int scanned = 0;
-				while (it.hasNext() && scanned++ < 200000) {
-					QString f = it.next();
-					QString key = QFileInfo(f).fileName().toLower();
-					if (!found.contains(key))
-						found.insert(key, f);
-				}
+				const QHash<QString, QString> found = filesUnder(folder);
 				for (OBSData &m : missing) {
 					QString name =
 						QFileInfo(QT_UTF8(obs_data_get_string(m, "path"))).fileName().toLower();
@@ -1341,13 +1751,31 @@ void Mediaboard::importFile(const QString &file, bool asNewBoard)
 		connect(append, &QRadioButton::toggled, settings, &QWidget::setDisabled);
 		for (QWidget *w : std::initializer_list<QWidget *>{asNew, replace, append, settings})
 			layout->addWidget(w);
+		OBSDataArrayAutoRelease list = obs_data_get_array(board, "tabs");
+		const size_t count = obs_data_array_count(list);
+		if (count > 1) {
+			layout->addSpacing(8);
+			layout->addWidget(new QLabel(QTStr("Import.Tabs"), &dialog));
+		}
+		TabBoxes boxes(layout, &dialog);
+		for (size_t t = 0; count > 1 && t < count; t++) {
+			OBSDataAutoRelease tab = obs_data_array_item(list, t);
+			boxes.add(QT_UTF8(obs_data_get_string(tab, "id")), QT_UTF8(obs_data_get_string(tab, "name")));
+		}
+		if (count > 1)
+			layout->addSpacing(8);
 		QDialogButtonBox *buttons =
 			new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
 		connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
 		connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+		boxes.require(buttons->button(QDialogButtonBox::Ok));
 		layout->addWidget(buttons);
 		if (dialog.exec() != QDialog::Accepted)
 			return;
+		if (count > 1)
+			obs_data_set_bool(board, "as_tabs", true);
+		if (count > 1 && (size_t)boxes.chosen().size() < count)
+			keepTabs(board, boxes.chosen());
 		mode = append->isChecked() ? Add : replace->isChecked() ? Replace : AsNew;
 		withSettings = settings->isChecked() && mode != Add;
 	}
@@ -1382,19 +1810,10 @@ void Mediaboard::importFile(const QString &file, bool asNewBoard)
 	} else {
 		backupBoard();
 		obs_data_erase(board, "board_name"); /* keep this board's name */
-		/* The current main source goes away with the old content. */
-		OBSSource old = source.Get();
-		if (old) {
-			OBSDataAutoRelease sourceData = obs_data_get_obj(board, "mediaboard_source");
-			if (sourceData)
-				obs_data_set_string(sourceData, "name", obs_source_get_name(old));
-		}
+		/* Their names are for the new ones. */
+		while (!strips.empty())
+			dropStrip(strips.begin()->first, true);
 		clear();
-		if (old) {
-			/* Its name is for the new one. */
-			obs_source_set_name(old, QT_TO_UTF8(uniqueSourceName(QTStr("Mediaboard") + " (old)")));
-			obs_source_remove(old);
-		}
 
 		loadImported(board, file);
 	}
@@ -1406,6 +1825,48 @@ void Mediaboard::importMedia(obs_data_t *board, bool keepCurrent)
 	QByteArray before = boardState(false);
 	OBSDataAutoRelease state = obs_data_create_from_json(before.constData());
 	OBSDataArrayAutoRelease rows = keepCurrent ? obs_data_get_array(state, "rows") : obs_data_array_create();
+
+	/* Its tabs come with it; a board that had only one goes to the shown tab. */
+	OBSDataArrayAutoRelease newTabs = obs_data_get_array(board, "tabs");
+	QHash<QString, QString> tabIds;
+	if (!keepCurrent) {
+		/* The media and the tabs, with the settings of here. */
+		OBSDataArrayAutoRelease list = obs_data_array_create();
+		for (size_t i = 0; i < obs_data_array_count(newTabs); i++) {
+			OBSDataAutoRelease t = obs_data_array_item(newTabs, i);
+			OBSDataAutoRelease copy = obs_data_create();
+			for (const char *key : {"id", "name", "color"})
+				obs_data_set_string(copy, key, obs_data_get_string(t, key));
+			writeTab(copy, cfg(), false);
+			obs_data_array_push_back(list, copy);
+		}
+		if (obs_data_array_count(list))
+			obs_data_set_array(state, "tabs", list);
+	} else if (obs_data_array_count(newTabs) > 1 ||
+		   (obs_data_array_count(newTabs) && obs_data_get_bool(board, "as_tabs"))) {
+		OBSDataArrayAutoRelease all = obs_data_get_array(state, "tabs");
+		for (size_t i = 0; i < obs_data_array_count(newTabs); i++) {
+			OBSDataAutoRelease t = obs_data_array_item(newTabs, i);
+			OBSDataAutoRelease copy = obs_data_create();
+			obs_data_apply(copy, t);
+			OBSDataAutoRelease mixer = obs_data_get_obj(copy, "mixer");
+			if (mixer) {
+				obs_data_erase(mixer, "uuid");
+				obs_data_erase(mixer, "name");
+			}
+			BPtr<char> uuid = os_generate_uuid();
+			QString id = QString(uuid.Get()).left(8);
+			tabIds.insert(QT_UTF8(obs_data_get_string(t, "id")), id);
+			obs_data_set_string(copy, "id", QT_TO_UTF8(id));
+			obs_data_array_push_back(all, copy);
+		}
+	}
+	auto setTab = [&](obs_data_t *row) {
+		if (keepCurrent)
+			obs_data_set_string(
+				row, "tab",
+				QT_TO_UTF8(tabIds.value(QT_UTF8(obs_data_get_string(row, "tab")), currentTab)));
+	};
 
 	/* Names are used once per board. */
 	QSet<QString> mediaNames, groupNames;
@@ -1438,6 +1899,7 @@ void Mediaboard::importMedia(obs_data_t *board, bool keepCurrent)
 		OBSDataAutoRelease header = obs_data_create();
 		obs_data_apply(header, g);
 		obs_data_set_string(header, "header", QT_TO_UTF8(unique(groupNames, name)));
+		setTab(header);
 		groupIndex.insert(name, groups.size());
 		groups.push_back({header.Get(),
 				  obs_data_has_user_value(g, "ungrouped_before")
@@ -1454,6 +1916,7 @@ void Mediaboard::importMedia(obs_data_t *board, bool keepCurrent)
 		obs_data_apply(row, m);
 		BPtr<char> uuid = os_generate_uuid();
 		obs_data_set_string(row, "uuid", uuid);
+		setTab(row);
 		obs_data_set_string(row, "name",
 				    QT_TO_UTF8(unique(mediaNames, QT_UTF8(obs_data_get_string(m, "name")))));
 		auto g = groupIndex.constFind(QT_UTF8(obs_data_get_string(m, "group")));
@@ -1488,14 +1951,19 @@ bool Mediaboard::loadImported(obs_data_t *board, const QString &)
 {
 	obs_data_set_bool(board, "keep_dock", true);
 
-	/* A new main source: own name and id. */
-	OBSDataAutoRelease sourceData = obs_data_get_obj(board, "mediaboard_source");
-	if (sourceData) {
-		obs_data_erase(sourceData, "uuid");
-		QString wanted = QT_UTF8(obs_data_get_string(sourceData, "name"));
-		if (wanted.isEmpty())
-			wanted = QTStr("Mediaboard") + " - " + boardName;
-		obs_data_set_string(sourceData, "name", QT_TO_UTF8(uniqueSourceName(wanted)));
+	/* New sources: their own names and ids. */
+	auto renew = [](obs_data_t *data, const char *key) {
+		OBSDataAutoRelease mixer = obs_data_get_obj(data, key);
+		if (mixer) {
+			obs_data_erase(mixer, "uuid");
+			obs_data_erase(mixer, "name");
+		}
+	};
+	renew(board, "mediaboard_source");
+	OBSDataArrayAutoRelease list = obs_data_get_array(board, "tabs");
+	for (size_t i = 0; i < obs_data_array_count(list); i++) {
+		OBSDataAutoRelease tab = obs_data_array_item(list, i);
+		renew(tab, "mixer");
 	}
 
 	load(board);
@@ -1505,11 +1973,8 @@ bool Mediaboard::loadImported(obs_data_t *board, const QString &)
 
 void Mediaboard::renameBoard()
 {
-	bool ok = false;
-	QString name = QInputDialog::getText(this, QTStr("RenameBoard.Title"), QTStr("NewBoard.Text"),
-					     QLineEdit::Normal, boardName, &ok)
-			       .trimmed();
-	if (ok && !name.isEmpty() && name != boardName)
+	const QString name = askName(this, QTStr("RenameBoard.Title"), QTStr("NewBoard.Text"), boardName);
+	if (!name.isEmpty() && name != boardName)
 		setBoardName(name);
 }
 
@@ -1519,6 +1984,7 @@ void Mediaboard::deleteBoard()
 			QMessageBox::Yes | QMessageBox::No, this);
 	QPushButton *exportFirst = box.addButton(QTStr("ExportBoard") + "...", QMessageBox::ActionRole);
 	box.setDefaultButton(QMessageBox::No);
+	translateButtons(box);
 	int answer;
 	do {
 		answer = box.exec();
@@ -1559,8 +2025,64 @@ void Mediaboard::setDeleted(bool on)
 		dock->toggleViewAction()->setVisible(!on);
 }
 
+/* Where the boards that went away were: an undo brings them back there. */
+QHash<QString, Mediaboard::Place> Mediaboard::places;
+
+void Mediaboard::rememberPlace()
+{
+	QDockWidget *dock = qobject_cast<QDockWidget *>(parentWidget());
+	if (!dock || dockId.isEmpty())
+		return;
+	Place place;
+	place.geometry = dock->saveGeometry();
+	const QRect me = dock->geometry();
+	for (Mediaboard *b : boards) {
+		QDockWidget *other = b == this ? nullptr : qobject_cast<QDockWidget *>(b->parentWidget());
+		if (dock->isFloating() || !other || other->isFloating() || !other->isVisible())
+			continue;
+		const QRect it = other->geometry();
+		const bool sameRow = me.top() < it.bottom() && it.top() < me.bottom();
+		const bool sameColumn = me.left() < it.right() && it.left() < me.right();
+		auto near = [](int a, int c) {
+			return std::abs(a - c) < 16;
+		};
+		const Side side = sameRow && near(it.right(), me.left())      ? Side::Right
+				  : sameRow && near(me.right(), it.left())    ? Side::Left
+				  : sameColumn && near(it.bottom(), me.top()) ? Side::Bottom
+				  : sameColumn && near(me.bottom(), it.top()) ? Side::Top
+									      : Side::None;
+		if (side == Side::None)
+			continue;
+		place.beside = b->dockId;
+		place.side = side;
+		break;
+	}
+	places[dockId] = place;
+}
+
+void Mediaboard::restorePlace()
+{
+	QDockWidget *dock = qobject_cast<QDockWidget *>(parentWidget());
+	if (!dock)
+		return;
+	const Place place = places.value(dockId);
+	for (Mediaboard *b : boards) {
+		if (b != this && !place.beside.isEmpty() && b->dockId == place.beside) {
+			b->placeBeside(this, place.side);
+			return;
+		}
+	}
+	dock->setFloating(true);
+	dock->resize(320, 420);
+	if (!place.geometry.isEmpty() && place.beside.isEmpty())
+		dock->restoreGeometry(place.geometry);
+	dock->setFloating(true);
+	dock->show();
+}
+
 void Mediaboard::destroyBoard()
 {
+	rememberPlace();
 	QByteArray id = dockId.toUtf8();
 	clear();
 	/* Deletes the dock and this widget: nothing may run after it. */
@@ -1596,11 +2118,11 @@ void Mediaboard::createSource()
 	if (deleted)
 		return;
 	if (obs_obj_invalid(source)) {
-		QString name = boardId.isEmpty() ? QTStr("Mediaboard")
-						 : uniqueSourceName(QTStr("Mediaboard") + " - " + boardName);
-		source = obs_source_create(BoardOutput::Id, QT_TO_UTF8(name), nullptr, nullptr);
-		obs_source_set_hidden(source, true);
+		/* Only shows the pictures: the sound is in the strips. */
+		QString name = QString("%1 [%2] screen").arg(QTStr("Mediaboard"), boardId.isEmpty() ? "main" : boardId);
+		source = obs_source_create_private(BoardOutput::Id, QT_TO_UTF8(name), nullptr);
 	}
+	syncStrips();
 	if (!player)
 		player = obs_source_create_private("ffmpeg_source", QT_TO_UTF8(QTStr("Mediaboard")), nullptr);
 
@@ -1619,15 +2141,16 @@ void Mediaboard::createSource()
 	OBSDataAutoRelease settings = obs_data_create();
 	obs_data_set_bool(settings, "restart_on_activate", false);
 	obs_source_update(player, settings);
-	if (monitoringLater)
-		setMonitoring(true);
-	monitoringLater = false;
+	routeNow();
 
 	applyOutput();
 }
 
 void Mediaboard::sceneChanged()
 {
+	const QString comes = currentSceneName();
+	if (comes != sceneNow && !sceneNow.isEmpty())
+		followScene(comes);
 	applyOutput();
 	if (outputExcluded)
 		return;
@@ -1648,16 +2171,9 @@ void Mediaboard::sceneChanged()
 void Mediaboard::applyOutput()
 {
 	sceneNow = currentSceneName();
-	bool excluded = false;
-
-	if (!excludeScenes.empty() || !includeScenes.empty()) {
-		OBSSourceAutoRelease scene = obs_frontend_get_current_scene();
-		if (scene) {
-			std::string name = obs_source_get_name(scene);
-			excluded = excludeScenes.count(name) > 0 ||
-				   (!includeScenes.empty() && !includeScenes.count(name));
-		}
-	}
+	/* Off when no tab can play on this scene. */
+	bool excluded = std::all_of(tabs.begin(), tabs.end(),
+				    [this](const BoardTabs::Tab &tab) { return excludedOn(tab.id, sceneNow); });
 
 	bool wasExcluded = outputExcluded;
 	outputExcluded = excluded;
@@ -1669,6 +2185,7 @@ void Mediaboard::applyOutput()
 			obs_source_media_stop(player);
 		clearVoices();
 		replaces.clear();
+		groupRuns.clear();
 		opaqueUnder.clear();
 		gainFactor.clear();
 		fades.clear();
@@ -1679,7 +2196,8 @@ void Mediaboard::applyOutput()
 	if (!excluded) {
 		for (obs_source_t *src : activeSources()) {
 			MediaObj *obj = MediaObj::findByUUID(uuidForSource(src));
-			if (obj && !allowedHere(obj) && obj->getDimPercent() == 0)
+			if (obj && ((!allowedHere(obj) && obj->getDimPercent() == 0) ||
+				    excludedOn(tabOf(obj->getUUID()), sceneNow)))
 				requestStop(src, false);
 			else
 				applyGain(src); /* dimmed (or back to normal) here */
@@ -1691,6 +2209,11 @@ void Mediaboard::applyOutput()
 		BoardOutput::setScene(source, active);
 	if (active && outputChannel >= 0)
 		obs_set_output_source(outputChannel, excluded ? nullptr : source.Get());
+	for (auto &st : strips) {
+		if (st.second->channel >= 0)
+			obs_set_output_source(st.second->channel,
+					      excludedOn(st.first, sceneNow) ? nullptr : st.second->source.Get());
+	}
 }
 
 QString Mediaboard::currentSceneName()
@@ -1814,7 +2337,7 @@ void Mediaboard::addPositionMenu(QMenu *parentMenu, QListWidgetItem *item)
 
 void Mediaboard::addShowSceneAction(QMenu *menu)
 {
-	QAction *showScene = menu->addAction(QTStr("ShowHiddenScene").arg(shownSceneName()));
+	QAction *showScene = menu->addAction(QTStr("ShowHiddenScene"));
 	menu->setToolTipsVisible(true);
 	showScene->setToolTip(QTStr("ShowHiddenScene.Tip"));
 	showScene->setCheckable(true);
@@ -1849,6 +2372,7 @@ void Mediaboard::applyStacking()
 
 	struct Entry {
 		obs_sceneitem_t *item;
+		int tab;
 		int row;
 		quint64 started;
 	};
@@ -1858,22 +2382,38 @@ void Mediaboard::applyStacking()
 		obs_source_t *src = obs_sceneitem_get_source(items[i]);
 		if (!isOwnSource(src))
 			continue;
-		int row = INT_MAX;
-		if (MediaObj *obj = MediaObj::findByUUID(uuidForSource(src)))
-			if (QListWidgetItem *li = findItem(obj))
+		int row = INT_MAX, tab = INT_MAX;
+		if (MediaObj *obj = MediaObj::findByUUID(uuidForSource(src))) {
+			if (QListWidgetItem *li = findItem(obj)) {
 				row = ui->list->row(li);
+				tab = tabIndex(li->data(TabRole).toString());
+			}
+		}
 		auto it = startOrder.find(src);
-		own.push_back({items[i], row, it == startOrder.end() ? 0 : it->second});
+		own.push_back({items[i], tab, row, it == startOrder.end() ? 0 : it->second});
 		slots_.push_back(i);
 	}
 	if (own.size() < 2)
 		return;
 
-	std::stable_sort(own.begin(), own.end(), [this](const Entry &a, const Entry &b) {
+	std::set<int> fading;
+	for (const Entry &e : own)
+		if (fadeOutFor(obs_sceneitem_get_source(e.item)) > 0)
+			fading.insert(e.tab);
+
+	std::stable_sort(own.begin(), own.end(), [&](const Entry &a, const Entry &b) {
 		/* true: a is behind b */
-		if (!allowOverlap)
-			return a.started > b.started; /* the media that leaves fades out over the new one */
-		if (stackByList && a.row != b.row)
+		/* Between tabs: the first one in front, like the top of a list,
+		 * or the last one. */
+		if (a.tab != b.tab)
+			return lastTabFront ? a.tab < b.tab : a.tab > b.tab;
+		const TabSettings &tab = a.tab < tabs.size() ? tabSettings[tabs[a.tab].id] : cfg();
+		if (!tab.allowOverlap) {
+			/* The media that leaves fades out over the new one; without
+			 * a fade, the new one comes on top. */
+			return fading.count(a.tab) ? a.started > b.started : a.started < b.started;
+		}
+		if (tab.stackByList && a.row != b.row)
 			return a.row > b.row;
 		return a.started < b.started;
 	});
@@ -1992,36 +2532,222 @@ obs_source_t *Mediaboard::playOnVoice(MediaObj *obj)
 		obs_data_set_string(settings, "local_file", QT_TO_UTF8(obj->getPath()));
 		obs_data_set_bool(settings, "looping", obj->loopEnabled());
 		obs_data_set_bool(settings, "restart_on_activate", false);
+		obs_data_set_bool(settings, "clear_on_media_end", !keepsLast(obj->getUUID()));
 	}
 
 	QString name = QString("%1 (%2)").arg(QTStr("Mediaboard"), obj->getName());
 
 	Voice v;
 	v.still = still;
-	v.source = obs_source_create_private(still ? "image_source" : "ffmpeg_source", QT_TO_UTF8(name), settings);
+	bool ready = false;
+	for (GroupRun &run : groupRuns) {
+		if (!run.next || run.nextUuid != obj->getUUID())
+			continue;
+		v.source = obs_source_get_ref(run.next);
+		run.next = nullptr;
+		run.nextUuid.clear();
+		ready = true;
+		break;
+	}
+	if (!v.source)
+		v.source =
+			obs_source_create_private(still ? "image_source" : "ffmpeg_source", QT_TO_UTF8(name), settings);
 	if (!v.source)
 		return nullptr;
 
 	v.uuid = obj->getUUID();
 	v.path = obj->getPath();
-	setCoverFilter(v.source, v.path);
-
 	/* Plays inside the mediaboard's hidden scene. */
 	addVoiceItem(v.source, obj);
 
 	obs_source_t *raw = v.source.Get();
+	if (ready) { /* it waits on its first picture */
+		OBSDataAutoRelease now = obs_data_create();
+		obs_data_set_bool(now, "looping", obj->loopEnabled());
+		if (obj->loopEnabled())
+			obs_source_update(raw, now);
+		obs_source_media_play_pause(raw, false);
+		obs_source_media_restart(raw);
+	}
 	voices.push_back(std::move(v));
+	setCoverFilter(raw, obj->getPath());
 	updateMix();
 	return raw;
 }
 
 void Mediaboard::updateMix()
 {
-	std::vector<obs_source_t *> media{player.Get()};
+	std::map<QString, std::vector<obs_source_t *>> media;
+	media[tabOf(mainUuid)].push_back(player.Get());
 	for (auto &v : voices)
 		if (!v.still)
-			media.push_back(v.source.Get());
-	BoardOutput::setMedia(source, media);
+			media[tabOf(v.uuid)].push_back(v.source.Get());
+	for (auto &st : strips)
+		BoardOutput::setMedia(st.second->source, media[st.first]);
+}
+
+/* ---------- The tabs in the Audio Mixer ---------- */
+
+void Mediaboard::Strip::watchLevel()
+{
+	meter = obs_volmeter_create(OBS_FADER_LOG);
+	obs_volmeter_attach_source(meter, source);
+	obs_volmeter_add_callback(
+		meter,
+		[](void *param, const float *, const float peak[MAX_AUDIO_CHANNELS], const float *) {
+			for (int c = 0; c < MAX_AUDIO_CHANNELS; c++)
+				if (std::isfinite(peak[c]) && peak[c] > -80.0f)
+					static_cast<Strip *>(param)->heardAt = os_gettime_ns();
+		},
+		this);
+}
+
+/* Kept a moment: the icon must not blink in the silences of a voice. */
+bool Mediaboard::Strip::heard() const
+{
+	return heardAt && os_gettime_ns() - heardAt < 1000000000ULL;
+}
+
+Mediaboard::Strip::~Strip()
+{
+	if (!meter)
+		return;
+	obs_volmeter_detach_source(meter);
+	obs_volmeter_destroy(meter);
+}
+
+obs_source_t *Mediaboard::strip()
+{
+	auto it = strips.find(currentTab);
+	return it == strips.end() ? nullptr : it->second->source.Get();
+}
+
+bool Mediaboard::usesChannel(int channel)
+{
+	return outputChannel == channel || std::any_of(strips.begin(), strips.end(), [channel](const auto &st) {
+		       return st.second->channel == channel;
+	       });
+}
+
+/* "Mediaboard 1 - Tab 1"; with a single tab, the board. */
+QString Mediaboard::stripName(const QString &tab)
+{
+	if (tabs.size() > 1)
+		return boardName + " - " + tabs.value(tabIndex(tab)).name;
+	const QString word = QTStr("Mediaboard");
+	return boardId.isEmpty() ? word : boardName.startsWith(word) ? boardName : word + " - " + boardName;
+}
+
+OBSDataAutoRelease Mediaboard::saveStrip(const QString &tab)
+{
+	auto it = strips.find(tab);
+	if (it != strips.end() && !obs_obj_invalid(it->second->source))
+		return obs_save_source(it->second->source);
+	OBSDataAutoRelease copy;
+	if (tabSettings[tab].mixer) {
+		copy = obs_data_create();
+		obs_data_apply(copy, tabSettings[tab].mixer);
+	}
+	return copy;
+}
+
+/* Its fader, filters... are kept, in case the tab comes back. */
+void Mediaboard::dropStrip(const QString &tab, bool remove)
+{
+	auto it = strips.find(tab);
+	if (it == strips.end())
+		return;
+	std::unique_ptr<Strip> st = std::move(it->second);
+	strips.erase(it);
+	st->outputs.clear();
+	if (st->channel >= 0) {
+		OBSSourceAutoRelease current = obs_get_output_source(st->channel);
+		if (current && current == st->source)
+			obs_set_output_source(st->channel, nullptr);
+	}
+	if (!st->source)
+		return;
+	BoardOutput::setMedia(st->source, {});
+	if (!remove)
+		return;
+	OBSDataAutoRelease data = obs_save_source(st->source);
+	obs_data_erase(data, "uuid");
+	obs_data_erase(data, "name");
+	tabSettings[tab].mixer = data.Get();
+	obs_source_set_name(st->source, QT_TO_UTF8(uniqueSourceName(QTStr("Mediaboard") + " (old)")));
+	obs_source_remove(st->source);
+}
+
+/* Nobody uses it: no strip in the Audio Mixer of such a scene collection. */
+bool Mediaboard::unused()
+{
+	QDockWidget *dock = qobject_cast<QDockWidget *>(parentWidget());
+	return boardId.isEmpty() && strips.empty() && tabs.size() <= 1 && !ui->list->count() && dock &&
+	       !dock->toggleViewAction()->isChecked();
+}
+
+/* One strip for each tab, with its name. */
+void Mediaboard::syncStrips()
+{
+	if (obs_obj_invalid(source) || deleted || unused())
+		return;
+	QStringList gone;
+	for (auto &st : strips)
+		if (tabIndex(st.first) >= tabs.size())
+			gone << st.first;
+	for (const QString &tab : gone)
+		dropStrip(tab, true);
+
+	bool created = false;
+	for (const BoardTabs::Tab &tab : tabs) {
+		QString name = stripName(tab.id);
+		std::unique_ptr<Strip> &st = strips[tab.id];
+		if (st && !obs_obj_invalid(st->source)) {
+			if (st->name != name) {
+				st->name = name;
+				if (name != obs_source_get_name(st->source))
+					obs_source_set_name(st->source, QT_TO_UTF8(uniqueSourceName(name)));
+			}
+			continue;
+		}
+		st = std::make_unique<Strip>();
+		st->name = name;
+		if (OBSData saved = tabSettings[tab.id].mixer) {
+			OBSDataAutoRelease data = obs_data_create();
+			obs_data_apply(data, saved);
+			/* A board with a single tab keeps the name given in the mixer. */
+			QString own = QT_UTF8(obs_data_get_string(data, "name"));
+			if (own.isEmpty() || tabs.size() > 1)
+				own = name;
+			obs_data_set_string(data, "name", QT_TO_UTF8(uniqueSourceName(own)));
+			obs_data_set_obj(data, "settings", nullptr);
+			obs_data_set_string(data, "id", BoardOutput::Id);
+			obs_data_set_string(data, "versioned_id", BoardOutput::Id);
+			st->source = obs_load_source(data);
+			/* Older versions played a media on this source. */
+			if (st->source)
+				for (const char *filter :
+				     {"Mediaboard Volume", "Mediaboard Hide Covers", "Media Board Fade",
+				      "Soundboard Volume", "Soundboard Hide Covers"})
+					removeLegacyFilter(st->source, filter);
+		}
+		if (!st->source)
+			st->source = obs_source_create(BoardOutput::Id, QT_TO_UTF8(uniqueSourceName(name)), nullptr,
+						       nullptr);
+		obs_source_set_hidden(st->source, true);
+		st->watchLevel();
+		st->knownMonitored = monitorsObs(st->source);
+		st->knownSent = listenSends(st->source);
+		st->channel = allocateChannel(LAST_CHANNEL - 1, LAST_AUDIO_CHANNEL);
+		if (st->channel < 0)
+			st->channel = allocateChannel(PRIMARY_CHANNEL - 1, LAST_CHANNEL);
+		created = true;
+	}
+	if (created) {
+		updateMix();
+		applyOutput();
+		routeNow();
+	}
 }
 
 void Mediaboard::removeVoice(size_t idx)
@@ -2055,6 +2781,7 @@ void Mediaboard::clearVoices()
 void Mediaboard::stopAll()
 {
 
+	groupRuns.clear();
 	/* Second press while sounds fade out: stop right away. */
 	bool fading = false;
 	for (auto &f : fades) {
@@ -2069,6 +2796,19 @@ void Mediaboard::stopAll()
 			requestStop(src, false);
 	}
 	updateProgress();
+}
+
+/* Play / pause and stop of the toolbar: the selected media or group, like the
+ * seek bar under them. */
+void Mediaboard::transportClicked(bool stop)
+{
+	QListWidgetItem *item = ui->list->currentItem();
+	if (!item)
+		return;
+	const bool running = item->data(MediaRenameDelegate::ProgressRole).isValid();
+	rowControlClicked(ui->list->row(item), stop      ? MediaRenameDelegate::PartStop
+					       : running ? MediaRenameDelegate::PartIcon
+							 : MediaRenameDelegate::PartPlay);
 }
 
 /* ---------- Playback engine ---------- */
@@ -2115,27 +2855,34 @@ void Mediaboard::forgetSource(obs_source_t *src)
 	fades.erase(src);
 	pendingStarts.erase(src);
 	seekIssued.erase(src);
+	seeks.erase(src);
+	glides.erase(src);
+	parted.erase(src);
 	retries.erase(src);
 	unseekable.erase(src);
 	seekCount.erase(src);
 	startOrder.erase(src);
+	startedAt.erase(src);
 	opaqueUnder.erase(src);
+	keepers.erase(src);
 	for (auto &r : replaces)
 		r.second.erase(std::remove(r.second.begin(), r.second.end(), src), r.second.end());
 }
 
 int Mediaboard::fadeInFor(obs_source_t *src)
 {
-	if (crossfadeActive())
-		return crossfadeMs;
+	const TabSettings &tab = cfgFor(src);
+	if (tab.crossfades())
+		return tab.crossfadeMs;
 	MediaObj *obj = MediaObj::findByUUID(uuidForSource(src));
 	return obj ? obj->getFadeIn() : 0;
 }
 
 int Mediaboard::fadeOutFor(obs_source_t *src)
 {
-	if (crossfadeActive())
-		return crossfadeMs;
+	const TabSettings &tab = cfgFor(src);
+	if (tab.crossfades())
+		return tab.crossfadeMs;
 	MediaObj *obj = MediaObj::findByUUID(uuidForSource(src));
 	return obj ? obj->getFadeOut() : 0;
 }
@@ -2160,25 +2907,134 @@ QString Mediaboard::pathForSource(obs_source_t *src)
 	return QString();
 }
 
-void Mediaboard::applyGain(obs_source_t *src)
+/* The volume of a media on a scene: the one chosen for that scene, or its own,
+ * lower outside its scenes if that was asked. */
+double Mediaboard::levelFor(MediaObj *obj, const QString &scene)
+{
+	if (!obj)
+		return 1.0;
+	auto own = obj->getSceneVolumes().constFind(scene);
+	if (own != obj->getSceneVolumes().constEnd())
+		return own.value();
+	const bool lower = !scene.isEmpty() && obj->getDimPercent() > 0 && !obj->allowedOnScene(scene);
+	return (double)obj->getVolume() * (lower ? obj->getDimPercent() / 100.0 : 1.0);
+}
+
+/* Changes what is heard now: the volume for this scene if it has one. */
+void Mediaboard::setLevel(MediaObj *obj, double amplitude)
+{
+	if (!obj)
+		return;
+	if (obj->getSceneVolumes().contains(sceneNow))
+		obj->getSceneVolumes()[sceneNow] = amplitude;
+	else if (!sceneNow.isEmpty() && obj->getDimPercent() > 0 && !obj->allowedOnScene(sceneNow) &&
+		 obj->getVolume() > 0)
+		obj->setDimPercent(std::clamp((int)std::lround(amplitude / obj->getVolume() * 100), 1, 100));
+	else
+		obj->setVolume((float)amplitude);
+	if (obs_source_t *src = sourceForUuid(obj->getUUID()))
+		glides.erase(src);
+	applyVolume(obj);
+}
+
+double Mediaboard::levelNow(obs_source_t *src)
+{
+	const double level = levelFor(MediaObj::findByUUID(uuidForSource(src)), sceneNow);
+	auto it = glides.find(src);
+	if (it == glides.end())
+		return level;
+	const double t = (double)(QDateTime::currentMSecsSinceEpoch() - it->second.start) / std::max(1, it->second.ms);
+	if (t >= 1)
+		return level;
+	/* Even to the ear. */
+	const double at =
+		std::cbrt(it->second.from) + (std::cbrt(level) - std::cbrt(it->second.from)) * std::max(0.0, t);
+	return at * at * at;
+}
+
+/* 1, then 0 for what left with a change of scene. */
+double Mediaboard::partLeft(obs_source_t *src, bool picture)
+{
+	auto it = parted.find(src);
+	if (it == parted.end() || !(picture ? it->second.picture : it->second.sound))
+		return 1.0;
+	const double t = (double)(QDateTime::currentMSecsSinceEpoch() - it->second.start) / std::max(1, it->second.ms);
+	return std::clamp(1.0 - t, 0.0, 1.0);
+}
+
+/* How long a media takes to follow a change of scene. */
+int Mediaboard::sceneFadeMs(MediaObj *obj)
+{
+	if (obj && obj->getSceneFade() >= 0)
+		return obj->getSceneFade();
+	OBSSourceAutoRelease transition = obs_frontend_get_current_transition();
+	if (transition && !strcmp(obs_source_get_unversioned_id(transition), "cut_transition"))
+		return 0;
+	return std::clamp(obs_frontend_get_transition_duration(), 0, 20000);
+}
+
+/* Another scene comes: what plays follows, each media in its way. */
+void Mediaboard::followScene(const QString &scene)
+{
+	const qint64 now = QDateTime::currentMSecsSinceEpoch();
+	for (obs_source_t *src : activeSources()) {
+		MediaObj *obj = MediaObj::findByUUID(uuidForSource(src));
+		if (!obj || excludedOn(tabOf(obj->getUUID()), scene))
+			continue;
+		const int ms = sceneFadeMs(obj);
+		const double from = levelNow(src);
+		if (std::fabs(from - levelFor(obj, scene)) > 0.001)
+			glides[src] = {from, now, std::max(ms, 60)}; /* no click, even with a cut */
+		else
+			glides.erase(src);
+
+		/* Chosen for that scene: it stays. */
+		if (obj->getIncludeScenes().contains(scene) || (!obj->allowedOnScene(scene) && !obj->getDimPercent()))
+			continue;
+		int mode = obj->getSceneSwitch() >= 0 ? obj->getSceneSwitch() : cfgFor(src).sceneSwitch;
+		bool picture = mode == SceneSound || mode == SceneLeave;
+		bool sound = mode == ScenePicture || mode == SceneLeave;
+		if (obj->getSceneVolumes().contains(scene))
+			sound = false; /* it has a volume there */
+		part(src, picture, sound, ms);
+	}
+}
+
+void Mediaboard::part(obs_source_t *src, bool picture, bool sound, int ms)
 {
 	MediaObj *obj = MediaObj::findByUUID(uuidForSource(src));
-	float volume = obj ? obj->getVolume() : 1.0f;
+	if (!obj || (!picture && !sound))
+		return;
+	const bool seen = !isAudioFile(obj->getPath()), heard = hasSound(obj);
+	if ((!seen || picture) && (!heard || sound)) {
+		/* Nothing of it stays. */
+		endRunAt(obj->getUUID());
+		pendingStarts.erase(src);
+		startFade(src, 0.0, ms, true);
+		return;
+	}
+	Parted &p = parted[src];
+	if (!p.picture && !p.sound)
+		p = {picture, sound, QDateTime::currentMSecsSinceEpoch(), ms};
+	for (GroupRun &run : groupRuns)
+		if (run.uuid == obj->getUUID())
+			run.parted = picture ? SceneSound : ScenePicture;
+}
+
+void Mediaboard::applyGain(obs_source_t *src)
+{
+	const TabSettings &tab = cfgFor(src);
 	auto it = gainFactor.find(src);
 	double factor = it == gainFactor.end() ? 1.0 : it->second;
-	/* Outside its scenes, a media can play quieter instead of stopping. */
-	double dim = 1.0;
-	if (obj && !sceneNow.isEmpty() && obj->getDimPercent() > 0 && !obj->allowedOnScene(sceneNow))
-		dim = obj->getDimPercent() / 100.0;
 	/* Crossfade: equal power, so the level does not dip in the middle. */
-	double audio = crossfadeActive() ? std::sin(std::clamp(factor, 0.0, 1.0) * 1.57079632679) : factor;
+	double audio = tab.crossfades() ? std::sin(std::clamp(factor, 0.0, 1.0) * 1.57079632679) : factor;
 	if (!isStillSource(src))
-		setSourceGain(src, (float)(volume * audio * dim));
+		setSourceGain(src, (float)(levelNow(src) * audio * partLeft(src, false)));
 
 	/* Pictures and videos fade visually too. */
 	QString path = pathForSource(src);
 	if (!path.isEmpty() && !isAudioFile(path))
-		setFadeOpacity(src, (opaqueUnder.count(src) ? 1.0 : factor) * dim);
+		setFadeOpacity(src, (opaqueUnder.count(src) ? 1.0 : factor) * partLeft(src, true));
 }
 
 void Mediaboard::setFadeOpacity(obs_source_t *src, double factor)
@@ -2224,6 +3080,9 @@ void Mediaboard::beginStart(obs_source_t *src)
 
 	fades.erase(src);
 	opaqueUnder.erase(src);
+	seeks.erase(src);
+	glides.erase(src);
+	parted.erase(src);
 	if (trimmed || fadeInFor(src) > 0) {
 		gainFactor[src] = 0.0;
 		pendingStarts[src] = QDateTime::currentMSecsSinceEpoch();
@@ -2258,6 +3117,10 @@ void Mediaboard::requestStop(obs_source_t *src, bool immediateIfFading)
 	if (!isOwnSource(src))
 		return;
 
+	/* Stopped, or replaced by something else: its group stops there. When
+	 * the group goes on by itself, it is already at the next one. */
+	endRunAt(uuidForSource(src));
+
 	auto it = fades.find(src);
 	if (it != fades.end() && it->second.stopAfter) {
 		if (immediateIfFading)
@@ -2287,6 +3150,10 @@ void Mediaboard::hardStop(obs_source_t *src)
 
 	if (src == player.Get()) {
 		mainStartedAt = 0;
+		/* It stops a little later: silent until its next start, or the
+		 * end of a fade would be heard at full volume. */
+		gainFactor[src] = 0.0;
+		applyGain(src);
 		obs_source_media_stop(player);
 	}
 }
@@ -2326,11 +3193,17 @@ void Mediaboard::engineTick()
 	qint64 now = QDateTime::currentMSecsSinceEpoch();
 	std::vector<obs_source_t *> toStop, toFade;
 
-	tickListen(now);
+	routeListen(now);
+	auto bypass = [this](bool on) {
+		for (auto &st : strips)
+			BoardOutput::setBypass(st.second->source, on);
+	};
 	if (shownScene) /* on air as a normal scene */
-		BoardOutput::setBypass(source, sceneInProgram(shownScene));
+		bypass(sceneInProgram(shownScene));
 	else
-		BoardOutput::setBypass(source, false);
+		bypass(false);
+
+	tickGroups(now);
 
 	/* Starts: jump to the trim start, then fade in. */
 	for (auto it = pendingStarts.begin(); it != pendingStarts.end();) {
@@ -2355,7 +3228,7 @@ void Mediaboard::engineTick()
 		if (src == player.Get() && !unseekable.count(src) && !seekIssued.count(src)) {
 			MediaObj *o = MediaObj::findByUUID(mainUuid);
 			int64_t limit = (now - it->second) + 300 + startPoint(o);
-			if (obs_source_media_get_time(src) > limit) {
+			if (timeOf(src) > limit) {
 				++it;
 				continue;
 			}
@@ -2384,7 +3257,7 @@ void Mediaboard::engineTick()
 
 		MediaObj *obj = MediaObj::findByUUID(uuidForSource(src));
 		int64_t trimStart = startPoint(obj);
-		int64_t time = obs_source_media_get_time(src);
+		int64_t time = timeOf(src);
 		if (trimStart > 0 && time < trimStart - 250 && !unseekable.count(src)) {
 			/* Seek once the file really plays (the seek is asynchronous). */
 			auto sit = seekIssued.find(src);
@@ -2421,10 +3294,11 @@ void Mediaboard::engineTick()
 		startFade(src, 1.0, fadeInFor(src), false);
 	}
 
-	/* The media that were replaced leave when the new one really starts. */
+	/* The media that were replaced leave when the new one can be seen (or
+	 * heard): the scene must not show between them. */
 	for (auto it = replaces.begin(); it != replaces.end();) {
 		obs_source_t *src = it->first;
-		if (pendingStarts.count(src) && isOwnSource(src)) {
+		if (isOwnSource(src) && !hasPicture(src)) {
 			++it;
 			continue;
 		}
@@ -2435,7 +3309,7 @@ void Mediaboard::engineTick()
 				continue;
 			/* Video to video: the new one is fully there under the old
 			 * one, so the program is not seen through the crossfade. */
-			if (crossfadeActive() && isOwnSource(src) && isOpaqueVideo(pathForSource(src)) &&
+			if (cfgFor(src).crossfades() && isOwnSource(src) && isOpaqueVideo(pathForSource(src)) &&
 			    isOpaqueVideo(pathForSource(old))) {
 				opaqueUnder.insert(src);
 				applyGain(src);
@@ -2446,6 +3320,18 @@ void Mediaboard::engineTick()
 	for (obs_source_t *old : toFade)
 		requestStop(old, false);
 
+	/* Last picture kept for the next media of a group, that never came. */
+	for (obs_source_t *src : std::set<obs_source_t *>(keepers)) {
+		bool awaited = std::any_of(replaces.begin(), replaces.end(), [src](const auto &r) {
+			return std::find(r.second.begin(), r.second.end(), src) != r.second.end();
+		});
+		QString uuid = uuidForSource(src);
+		awaited = awaited || std::any_of(groupRuns.begin(), groupRuns.end(),
+						 [&](const GroupRun &run) { return run.uuid == uuid; });
+		if (!awaited && obs_source_media_get_state(src) == OBS_MEDIA_STATE_ENDED)
+			hardStop(src);
+	}
+
 	/* Trim end, loops inside the trimmed part, fade out before the end. */
 	for (obs_source_t *src : activeSources()) {
 		if (pendingStarts.count(src) || obs_source_media_get_state(src) != OBS_MEDIA_STATE_PLAYING)
@@ -2455,7 +3341,7 @@ void Mediaboard::engineTick()
 		if (!obj)
 			continue;
 
-		int64_t time = obs_source_media_get_time(src);
+		int64_t time = timeOf(src);
 		int64_t duration = obs_source_media_get_duration(src);
 		int64_t trimStart = obj->getTrimStart();
 		int64_t trimEnd = obj->getTrimEnd();
@@ -2481,6 +3367,20 @@ void Mediaboard::engineTick()
 		if (!loop && out > 0 && end > 0 && !fades.count(src) && end - time <= out)
 			startFade(src, 0.0, (int)std::max<int64_t>(1, end - time), true);
 	}
+
+	/* Volumes and pictures that follow a change of scene */
+	for (auto it = glides.begin(); it != glides.end();) {
+		obs_source_t *src = it->first;
+		const bool done = now - it->second.start >= it->second.ms;
+		it = done || !isOwnSource(src) ? glides.erase(it) : std::next(it);
+		if (isOwnSource(src))
+			applyGain(src);
+		if (QListWidgetItem *item = findItem(MediaObj::findByUUID(uuidForSource(src))))
+			item->setData(MediaRenameDelegate::LevelRole, levelNow(src));
+	}
+	for (auto &p : parted)
+		if (now - p.second.start < p.second.ms + 100 && isOwnSource(p.first))
+			applyGain(p.first);
 
 	/* Fades */
 	for (auto it = fades.begin(); it != fades.end();) {
@@ -2512,7 +3412,8 @@ void Mediaboard::engineTick()
 		updateProgress();
 
 	/* Nothing plays: look rarely, wake() brings the full pace back. */
-	bool busy = !pendingStarts.empty() || !replaces.empty() || !fades.empty() || !activeSources().empty();
+	bool busy = !groupRuns.isEmpty() || !pendingStarts.empty() || !replaces.empty() || !fades.empty() ||
+		    !glides.empty() || !parted.empty() || !activeSources().empty();
 	if (!busy && engineTimer.interval() != IdleMs)
 		engineTimer.setInterval(IdleMs);
 	else if (busy)
@@ -2521,8 +3422,8 @@ void Mediaboard::engineTick()
 
 void Mediaboard::openFilters()
 {
-	if (!obs_obj_invalid(source))
-		obs_frontend_open_source_filters(source);
+	if (strip())
+		obs_frontend_open_source_filters(strip());
 }
 
 void Mediaboard::updateProgress()
@@ -2531,6 +3432,8 @@ void Mediaboard::updateProgress()
 	/* Release voices that finished playing. */
 	for (size_t i = voices.size(); i-- > 0;) {
 		obs_media_state state = obs_source_media_get_state(voices[i].source);
+		if (keepers.count(voices[i].source.Get()))
+			continue; /* see engineTick */
 		if (state == OBS_MEDIA_STATE_ENDED || state == OBS_MEDIA_STATE_STOPPED ||
 		    state == OBS_MEDIA_STATE_ERROR)
 			removeVoice(i);
@@ -2557,7 +3460,7 @@ void Mediaboard::updateProgress()
 			return;
 
 		int64_t duration = obs_source_media_get_duration(src);
-		int64_t time = obs_source_media_get_time(src);
+		int64_t time = shownTime(src);
 
 		/* Progress inside the trimmed part. */
 		int64_t begin = 0, end = duration;
@@ -2581,6 +3484,8 @@ void Mediaboard::updateProgress()
 
 	for (int i = 0; i < ui->list->count(); i++) {
 		QListWidgetItem *item = ui->list->item(i);
+		if (isGroupItem(item))
+			continue;
 		QString uuid = item->data(Qt::UserRole).toString();
 
 		auto it = playing.find(uuid);
@@ -2597,48 +3502,56 @@ void Mediaboard::updateProgress()
 			item->setData(MediaRenameDelegate::RemainingRole, QVariant());
 			item->setData(MediaRenameDelegate::PausedRole, QVariant());
 		}
+
+		QVariant cue;
+		if (it == playing.end() && cues.contains(uuid)) {
+			MediaObj *o = MediaObj::findByUUID(uuid);
+			int64_t from = o ? o->getTrimStart() : 0, to = o ? lengthCache.value(o->getPath()).length : 0;
+			if (o && o->getTrimEnd() > 0)
+				to = std::min(to, o->getTrimEnd());
+			if (to > from)
+				cue = std::clamp((double)(startPoint(o) - from) / (double)(to - from), 0.0, 1.0);
+		}
+		if (item->data(MediaRenameDelegate::CueRole) != cue)
+			item->setData(MediaRenameDelegate::CueRole, cue);
+		showLevel(item);
 	}
+
+	updateGroupRows();
+	updateTabMarks();
+
+	if (strips.empty() && !unused())
+		syncStrips();
 
 	int count = (int)playing.size();
 	if (count == 0 && progressTimer.interval() != IdleMs)
 		progressTimer.setInterval(IdleMs);
 	bool several = count >= 2;
-	bool showLabel = several || outputExcluded;
-	if (stopAllAction->isVisible() != several)
-		stopAllAction->setVisible(several);
-
-	if (showLabel) {
-		QString full, compact, tiny;
-		if (outputExcluded) {
-			full = QTStr("ExcludedHere");
-			compact = QTStr("ExcludedShort");
-			tiny = QString::fromUtf8("\u2298");
-		} else if (hoverStopAll) {
-			full = QTStr("StopAll");
-			compact = QTStr("StopAllShort");
-			tiny = QTStr("StopAllTiny");
-		} else {
-			full = QTStr("SoundsPlaying").arg(count);
-			compact = QString::fromUtf8("\u25B6 %1").arg(count);
-			tiny = compact;
-		}
-
-		/* Narrow dock: use the short text so the label and the stop
-		 * button stay in the toolbar instead of the overflow menu. */
-		int available = toolbarRoom({playingLabelAction, spacerAction}) - 20;
+	bool excludedNow = outputExcluded || (count == 0 && excludedOn(currentTab, sceneNow));
+	/* A narrow dock keeps play and stop. */
+	const bool showCount = several && toolbarRoom({countAction, spacerAction, timeAction}) >= 50;
+	if (countAction->isVisible() != showCount)
+		countAction->setVisible(showCount);
+	if (several && countLabel->text() != QString::number(count)) {
+		countLabel->setText(QString::number(count));
+		counter->setToolTip(QTStr("SoundsPlaying").arg(count) + "\n" + QTStr("StopAll"));
+	}
+	if (excludedNow) {
+		const QString full = QTStr("ExcludedHere");
+		const int room = toolbarRoom({playingLabelAction, spacerAction}) - 20;
 		QFontMetrics fm(playingLabel->font());
-		QString text = fm.horizontalAdvance(full) + 8 <= available      ? full
-			       : fm.horizontalAdvance(compact) + 8 <= available ? compact
-										: tiny;
-
+		const QString text = fm.horizontalAdvance(full) + 8 <= room ? full
+				     : fm.horizontalAdvance(QTStr("ExcludedShort")) + 8 <= room
+					     ? QTStr("ExcludedShort")
+					     : QString::fromUtf8("\u2298");
 		if (playingLabel->text() != text)
 			playingLabel->setText(text);
 		if (playingLabel->toolTip() != full)
 			playingLabel->setToolTip(full);
 	}
 
-	if (playingLabelAction->isVisible() != showLabel)
-		playingLabelAction->setVisible(showLabel);
+	if (playingLabelAction->isVisible() != excludedNow)
+		playingLabelAction->setVisible(excludedNow);
 	updateToolbarIcons();
 
 	bindControls();
@@ -2675,6 +3588,7 @@ void Mediaboard::buildGearMenu()
 		old->deleteLater();
 	gearMenu->clear();
 
+	addTabHeading(gearMenu);
 	fillAddMenu(gearMenu->addMenu(QTStr("Add")));
 	addListenMenu(gearMenu);
 
@@ -2685,10 +3599,13 @@ void Mediaboard::buildGearMenu()
 	playMenu->addSeparator();
 	addFadesMenu(playMenu, {}, QTStr("FadesDefault"), true);
 	playMenu->addSeparator();
+	playMenu->addAction(QTStr("SceneSwitch"))->setEnabled(false);
+	addMenuChoice(playMenu, sceneSwitchTexts(), cfg().sceneSwitch, [this](int i) { cfg().sceneSwitch = i; });
+	playMenu->addSeparator();
 	playMenu->addAction(QTStr("WhenMediaStarts"))->setEnabled(false);
-	auto modes = addMenuChoice(playMenu, {QTStr("AllowOverlap"), QTStr("PlayModeSingle")}, allowOverlap ? 0 : 1,
-				   [this](int i) {
-					   allowOverlap = i == 0;
+	auto modes = addMenuChoice(playMenu, {QTStr("AllowOverlap"), QTStr("PlayModeSingle")},
+				   cfg().allowOverlap ? 0 : 1, [this](int i) {
+					   cfg().allowOverlap = i == 0;
 					   applyStacking();
 				   });
 	modes[0]->setToolTip(QTStr("AllowOverlap.Tip"));
@@ -2696,29 +3613,39 @@ void Mediaboard::buildGearMenu()
 
 	/* Pictures and videos shown together: which one is in front. */
 	QCheckBox *stack = addMenuBox(
-		playMenu, QTStr("StackByList"), stackByList,
+		playMenu, QTStr("StackByList"), cfg().stackByList,
 		[this](bool checked) {
-			stackByList = checked;
+			cfg().stackByList = checked;
 			applyStacking();
 		},
 		QTStr("StackByList.Tip"));
-	stack->setEnabled(allowOverlap); /* one at a time: nothing to order */
+	stack->setEnabled(cfg().allowOverlap); /* one at a time: nothing to order */
 	connect(modes[0], &QCheckBox::toggled, stack, &QWidget::setEnabled);
+
+	if (tabs.size() > 1) {
+		playMenu->addSeparator();
+		playMenu->addAction(QTStr("TabOrder"))->setEnabled(false);
+		addMenuChoice(playMenu, {QTStr("TabOrder.First"), QTStr("TabOrder.Last")}, lastTabFront ? 1 : 0,
+			      [this](int i) {
+				      lastTabFront = i == 1;
+				      applyStacking();
+			      });
+	}
 
 	playMenu->addSeparator();
 	playMenu->addAction(QTStr("WhenClicked"))->setEnabled(false);
-	auto clicks = addMenuChoice(playMenu, {QTStr("ClickPlay"), QTStr("ClickSelectMode")}, clickSelectMode ? 1 : 0,
-				    [this](int i) { clickSelectMode = i == 1; });
+	auto clicks = addMenuChoice(playMenu, {QTStr("ClickPlay"), QTStr("ClickSelectMode")},
+				    cfg().clickSelectMode ? 1 : 0, [this](int i) { cfg().clickSelectMode = i == 1; });
 	playMenu->addSeparator();
 	playMenu->addAction(QTStr("DoubleClick"))->setEnabled(false);
 	auto doubles = addMenuChoice(
 		playMenu, {QTStr("DoubleClickToggle"), QTStr("DoubleClickPause"), QTStr("DoubleClickNothing")},
-		!doubleClickToggle ? 2
-		: doubleClickPause ? 1
-				   : 0,
+		!cfg().doubleClickToggle ? 2
+		: cfg().doubleClickPause ? 1
+					 : 0,
 		[this](int i) {
-			doubleClickToggle = i != 2;
-			doubleClickPause = i == 1;
+			cfg().doubleClickToggle = i != 2;
+			cfg().doubleClickPause = i == 1;
 		});
 	/* With a plain click = play, a double click would play + stop. */
 	auto enableDoubles = [doubles](bool selectOnly) {
@@ -2727,59 +3654,156 @@ void Mediaboard::buildGearMenu()
 			box->setToolTip(selectOnly ? QString() : QTStr("DoubleClick.Tip"));
 		}
 	};
-	enableDoubles(clickSelectMode);
+	enableDoubles(cfg().clickSelectMode);
 	connect(clicks[1], &QCheckBox::toggled, this, enableDoubles);
 
-	/* Display */
-	QMenu *viewMenu = gearMenu->addMenu(QTStr("Display"));
-	viewMenu->setToolTipsVisible(true);
-	addMenuChoice(viewMenu, {MainStr("List"), MainStr("Grid")}, ui->list->GetGridMode() ? 1 : 0,
-		      [this](int i) { ui->list->SetGridMode(i == 1); });
-	viewMenu->addSeparator();
-	addMenuBox(
-		viewMenu, QTStr("HideCovers"), hideCovers,
-		[this](bool checked) {
-			hideCovers = checked;
-			applyCoverFilter();
-		},
-		QTStr("HideCovers.Tip"));
-	viewMenu->addSeparator();
-	addShowSceneAction(viewMenu);
-
 	addSortMenu(gearMenu, nullptr);
+
+	/* Where it plays */
+	for (bool inc : {false, true}) {
+		QMenu *sub = gearMenu->addMenu(QTStr(inc ? "IncludeScenes" : "ExcludeScenes"));
+		auto scenes = [this, inc]() -> std::set<std::string> & {
+			return inc ? cfg().includeScenes : cfg().excludeScenes;
+		};
+		addSceneChecklist(
+			sub, [scenes](const std::string &n) { return scenes().count(n) > 0; },
+			[this, scenes](const std::string &n, bool on) {
+				if (on)
+					scenes().insert(n);
+				else
+					scenes().erase(n);
+				applyOutput();
+				updateProgress();
+			});
+	}
+	gearMenu->addSeparator();
 
 	/* This mediaboard */
 	QMenu *boardMenu = gearMenu->addMenu(QTStr("Mediaboard"));
 	boardMenu->addAction(QTStr("RenameBoard") + "...", this, &Mediaboard::renameBoard);
 	boardMenu->addAction(QTStr("AddBoard") + "...", this, []() { addBoardInteractive(); });
 	boardMenu->addSeparator();
-	boardMenu->addAction(QTStr("ExportBoard") + "...", this, &Mediaboard::exportBoard);
+	boardMenu->addAction(QTStr("ExportBoard") + "...", this, [this]() { exportBoard(); });
 	boardMenu->addAction(QTStr("ImportBoard") + "...", this, &Mediaboard::importBoard);
-	boardMenu->addSeparator();
-	for (bool inc : {false, true}) {
-		std::set<std::string> *scenes = inc ? &includeScenes : &excludeScenes;
-		QMenu *sub = boardMenu->addMenu(QTStr(inc ? "IncludeScenes" : "ExcludeScenes"));
-		addSceneChecklist(
-			sub, [scenes](const std::string &n) { return scenes->count(n) > 0; },
-			[this, scenes](const std::string &n, bool on) {
-				if (on)
-					scenes->insert(n);
-				else
-					scenes->erase(n);
-				applyOutput();
-			});
-	}
 	boardMenu->addSeparator();
 	boardMenu->addAction(QTStr("DeleteBoard") + "...", this, &Mediaboard::deleteBoard, Qt::QueuedConnection);
 
-	gearMenu->addSeparator();
 	gearMenu->addAction(QTStr("AudioFilters") + "...", this, &Mediaboard::openFilters)
 		->setEnabled(!obs_obj_invalid(source));
 	addBoardVolume(gearMenu);
 	MenuGuard::watch(gearMenu);
 }
 
-/* A box instead of a ticked action: the menu stays open after a click. */
+/* The button next to the volume */
+void Mediaboard::buildDisplayMenu()
+{
+	displayMenu->clear();
+	displayMenu->setToolTipsVisible(true);
+	addTabHeading(displayMenu);
+	auto looks = addMenuChoice(displayMenu, {MainStr("List"), QTStr("Grid"), QTStr("Filmstrip")},
+				   cfg().grid        ? 1
+				   : cfg().filmstrip ? 2
+						     : 0,
+				   [this](int i) {
+					   cfg().grid = i == 1;
+					   cfg().filmstrip = i == 2;
+					   applyLook();
+				   });
+	looks[2]->setToolTip(QTStr("Filmstrip.Tip"));
+	addSizeSlider(displayMenu, looks);
+	displayMenu->addSeparator();
+	QCheckBox *full = addMenuBox(displayMenu, QTStr("StripFull"), cfg().stripFull, [this](bool on) {
+		cfg().stripFull = on;
+		applyLook();
+	});
+	QCheckBox *names = addMenuBox(displayMenu, QTStr("StripNames"), cfg().stripNames, [this, full](bool on) {
+		cfg().stripNames = on;
+		if (!on) { /* both in one go: never an empty line */
+			cfg().stripFull = true;
+			QSignalBlocker block(full);
+			full->setChecked(true);
+		}
+		applyLook();
+	});
+	/* For the filmstrip only. The line under it is for the names: without
+	 * them, always the full height. */
+	auto link = [full, names, strip = looks[2]]() {
+		full->setEnabled(strip->isChecked() && names->isChecked());
+		names->setEnabled(strip->isChecked());
+	};
+	link();
+	for (QCheckBox *box : {full, names, looks[2]})
+		connect(box, &QCheckBox::toggled, full, link);
+	displayMenu->addSeparator();
+	addMenuBox(
+		displayMenu, QTStr("HideCovers"), cfg().hideCovers,
+		[this](bool checked) {
+			cfg().hideCovers = checked;
+			applyCoverFilter();
+		},
+		QTStr("HideCovers.Tip"));
+	addMenuBox(displayMenu, QTStr("HideExtensions"), cfg().hideExtensions, [this](bool checked) {
+		cfg().hideExtensions = checked;
+		ui->list->SetHideExtensions(checked);
+	});
+	displayMenu->addSeparator();
+	addShowSceneAction(displayMenu);
+	MenuGuard::watch(displayMenu);
+}
+
+/* The height of the filmstrips, or the width of the pads. */
+void Mediaboard::addSizeSlider(QMenu *menu, const std::vector<QCheckBox *> &looks)
+{
+	QWidget *line = new QWidget(menu);
+	QHBoxLayout *layout = new QHBoxLayout(line);
+	layout->setContentsMargins(12, 4, 12, 4); /* like the boxes above */
+	layout->setSpacing(8);
+	QLabel *label = new QLabel(QTStr("DisplaySize"), line);
+	QSlider *slider = new QSlider(Qt::Horizontal, line);
+	slider->setMinimumWidth(130);
+	slider->setRange(0, 100);
+	layout->addWidget(label);
+	layout->addWidget(slider, 1);
+	auto bounds = [this]() {
+		return cfg().grid ? QPair<double, double>(SceneTree::MinPad, SceneTree::MaxPad)
+				  : QPair<double, double>(SceneTree::MinStrip, SceneTree::MaxStrip);
+	};
+	/* By ratio: as fine for the small sizes as for the large ones. */
+	auto show = [this, slider, label, line, bounds]() {
+		QSignalBlocker block(slider);
+		auto [least, most] = bounds();
+		double size = std::clamp<double>(cfg().grid ? cfg().padWidth : cfg().stripHeight, least, most);
+		slider->setValue((int)std::lround(100 * std::log(size / least) / std::log(most / least)));
+		line->setEnabled(cfg().grid || cfg().filmstrip);
+		label->setEnabled(line->isEnabled());
+	};
+	show();
+	for (QCheckBox *box : looks)
+		connect(box, &QCheckBox::toggled, slider, [show](bool on) {
+			if (on)
+				show();
+		});
+	connect(slider, &QSlider::valueChanged, this, [this, bounds](int value) {
+		auto [least, most] = bounds();
+		int size = (int)std::lround(least * std::pow(most / least, value / 100.0));
+		(cfg().grid ? cfg().padWidth : cfg().stripHeight) = size;
+		applyLook();
+	});
+	QWidgetAction *action = new QWidgetAction(menu);
+	action->setDefaultWidget(line);
+	menu->addAction(action);
+}
+
+void Mediaboard::applyLook()
+{
+	ui->list->SetHideExtensions(cfg().hideExtensions);
+	ui->list->SetSizes(cfg().stripHeight, cfg().padWidth);
+	ui->list->SetLine(cfg().stripFull, cfg().stripNames);
+	ui->list->SetStripMode(cfg().filmstrip);
+	if (ui->list->GetGridMode() != cfg().grid)
+		ui->list->SetGridMode(cfg().grid);
+}
+
 QCheckBox *Mediaboard::addMenuBox(QMenu *menu, const QString &text, bool checked, std::function<void(bool)> changed,
 				  const QString &tip)
 {
@@ -2811,122 +3835,47 @@ std::vector<QCheckBox *> Mediaboard::addMenuChoice(QMenu *menu, const QStringLis
 	return boxes;
 }
 
-void Mediaboard::setBoardVolume(int percent)
-{
-	obs_source_set_volume(source, percent / 100.0f);
-}
-
-/* The master volume: the fader of the board in the Audio Mixer. */
+/* The fader of the tab in the Audio Mixer. */
 void Mediaboard::addBoardVolume(QMenu *menu)
 {
-	if (obs_obj_invalid(source))
+	if (!strip())
 		return;
-	QString name = boardName.size() > 24 ? boardName.left(23) + QString(QChar(0x2026)) : boardName;
-	addPercentWidget(
-		menu, QTStr("BoardVolume").arg(name), 100,
-		[this]() { return (int)std::lround(obs_source_get_volume(source) * 100.0f); },
-		[this](int v) { setBoardVolume(v); });
+	QString name = tabs.size() > 1 ? tabName() : boardName;
+	name = name.size() > 24 ? name.left(23) + QString(QChar(0x2026)) : name;
+	addLevelWidget(menu, QTStr("BoardVolume").arg(name), 1.0, obs_source_get_volume(strip()),
+		       [this](double v) { obs_source_set_volume(strip(), (float)v); });
 }
 
-/* ---------- Listening on a device ---------- */
+/* ---------- Monitoring ---------- */
 
-bool Mediaboard::monitorsObs()
+bool Mediaboard::monitorsObs(obs_source_t *src)
 {
-	return !obs_obj_invalid(source) && obs_source_get_monitoring_type(source) != OBS_MONITORING_TYPE_NONE;
+	return src && BoardOutput::monitored(src);
 }
 
 bool Mediaboard::monitoring()
 {
-	return monitorsObs() || (listenersOn && !listeners.empty());
+	return cfg().listen;
 }
 
-/* Either the monitoring device of OBS, or outputs of the computer: both have
- * their own delay, and would be heard twice. The choice is kept while the
- * monitoring is off, and choosing doesn't turn it on. */
-void Mediaboard::setMonitoring(bool on)
+void Mediaboard::runOutputs(Strip &st, obs_source_t *src, const QList<DeviceOutput::Device> &wanted, qint64 now)
 {
-	if (obs_obj_invalid(source))
-		return;
-	if (on && listeners.empty())
-		monitorObs = true;
-	bool obs = on && listeners.empty();
-	if (obs != monitorsObs())
-		obs_source_set_monitoring_type(source,
-					       obs ? OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT : OBS_MONITORING_TYPE_NONE);
-	listenersOn = on && !listeners.empty();
-	for (auto &l : listeners) {
-		l->retryAt = 0;
-		if (!on)
-			l->output.stop();
-	}
-	updateToolbarIcons();
-}
-
-void Mediaboard::chooseObsOutput(bool chosen)
-{
-	bool on = monitoring();
-	monitorObs = chosen;
-	if (chosen)
-		listeners.clear();
-	setMonitoring(on && chosen);
-}
-
-void Mediaboard::chooseOutput(const DeviceOutput::Device &device, bool chosen)
-{
-	bool on = monitoring();
-	auto it = std::find_if(listeners.begin(), listeners.end(),
-			       [&](const auto &l) { return l->id == device.id || l->name == device.name; });
-	if (!chosen && it != listeners.end())
-		listeners.erase(it);
-	if (chosen && it == listeners.end()) {
+	auto &list = st.outputs;
+	list.erase(std::remove_if(list.begin(), list.end(),
+				  [&](const auto &l) {
+					  return std::none_of(wanted.begin(), wanted.end(),
+							      [&](const auto &d) { return d.id == l->id; });
+				  }),
+		   list.end());
+	for (const DeviceOutput::Device &d : wanted) {
+		if (std::any_of(list.begin(), list.end(), [&](const auto &l) { return l->id == d.id; }))
+			continue;
 		auto l = std::make_unique<Listener>();
-		l->id = device.id;
-		l->name = device.name;
-		listeners.push_back(std::move(l));
+		l->id = d.id;
+		l->name = d.name;
+		list.push_back(std::move(l));
 	}
-	if (chosen)
-		monitorObs = false;
-	setMonitoring(on && !listeners.empty());
-}
-
-/* Not sent out: taken off all the tracks. */
-void Mediaboard::setListenSends(bool send)
-{
-	if (obs_obj_invalid(source))
-		return;
-	uint32_t mixers = obs_source_get_audio_mixers(source);
-	if (!send) {
-		if (mixers)
-			listenMixers = mixers;
-		obs_source_set_audio_mixers(source, 0);
-		return;
-	}
-	if (!mixers)
-		obs_source_set_audio_mixers(source, listenMixers ? listenMixers : 0x3F);
-	if (obs_source_get_monitoring_type(source) == OBS_MONITORING_TYPE_MONITOR_ONLY)
-		obs_source_set_monitoring_type(source, OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT);
-}
-
-bool Mediaboard::listenSends()
-{
-	return obs_obj_invalid(source) || (obs_source_get_audio_mixers(source) != 0 &&
-					   obs_source_get_monitoring_type(source) != OBS_MONITORING_TYPE_MONITOR_ONLY);
-}
-
-void Mediaboard::tickListen(qint64 now)
-{
-	if (obs_obj_invalid(source))
-		return;
-	/* Turned on in the Audio Mixer: that one is used. */
-	if (monitorsObs() && !listeners.empty()) {
-		listeners.clear();
-		listenersOn = false;
-		monitorObs = true;
-	}
-	if (!listenersOn || listeners.empty())
-		return;
-
-	for (auto &l : listeners) {
+	for (auto &l : list) {
 		if (!l->output.running()) {
 			/* Unplugged, or not there yet: look again every few seconds. */
 			if (now < l->retryAt)
@@ -2934,8 +3883,103 @@ void Mediaboard::tickListen(qint64 now)
 			l->retryAt = now + 5000;
 			l->output.start(l->id, l->name);
 		}
-		l->output.setSources({source.Get()});
+		l->output.setSources({src});
 	}
+}
+
+/* Puts in place what the tabs ask for. */
+void Mediaboard::routeListen(qint64 now)
+{
+	for (auto &entry : strips) {
+		Strip &st = *entry.second;
+		obs_source_t *src = st.source;
+		TabSettings &t = tabSettings[entry.first];
+		if (obs_obj_invalid(src))
+			continue;
+		/* The button of the Audio Mixer turns the monitoring on and off; the
+		 * outputs that were chosen stay. With outputs of the computer, that
+		 * button is always off in OBS: each click on it changes the state. */
+		if (monitorsObs(src) != st.knownMonitored)
+			t.listen = t.outputs.isEmpty() ? monitorsObs(src) : !t.listen;
+		if (listenSends(src) != st.knownSent)
+			t.listenSend = listenSends(src);
+
+		bool obs = t.listen && t.outputs.isEmpty();
+		if (obs != monitorsObs(src))
+			BoardOutput::setMonitored(src, obs);
+		if (t.listenSend != listenSends(src))
+			setListenSends(src, t);
+		st.knownMonitored = monitorsObs(src);
+		st.knownSent = listenSends(src);
+		runOutputs(st, src, t.listen ? t.outputs : QList<DeviceOutput::Device>(), now);
+	}
+}
+
+void Mediaboard::routeNow()
+{
+	routeListen(QDateTime::currentMSecsSinceEpoch());
+	updateToolbarIcons();
+	updateTabMarks();
+}
+
+/* Either the monitoring device of OBS, or outputs of the computer: both have
+ * their own delay, and would be heard twice. The choice is kept while the
+ * monitoring is off, and choosing doesn't turn it on. */
+void Mediaboard::setMonitoring(bool on)
+{
+	TabSettings &tab = cfg();
+	if (on && tab.outputs.isEmpty())
+		tab.listenObs = true;
+	tab.listen = on;
+	routeNow();
+}
+
+void Mediaboard::chooseObsOutput(bool chosen)
+{
+	TabSettings &tab = cfg();
+	bool on = tab.listen;
+	tab.listenObs = chosen;
+	if (chosen)
+		tab.outputs.clear();
+	setMonitoring(on && chosen);
+}
+
+void Mediaboard::chooseOutput(const DeviceOutput::Device &device, bool chosen)
+{
+	TabSettings &tab = cfg();
+	bool on = tab.listen;
+	auto same = [&](const DeviceOutput::Device &d) {
+		return d.id == device.id || d.name == device.name;
+	};
+	tab.outputs.removeIf(same);
+	if (chosen) {
+		tab.outputs << device;
+		std::sort(tab.outputs.begin(), tab.outputs.end(),
+			  [](const auto &a, const auto &b) { return a.id < b.id; });
+		tab.listenObs = false;
+	}
+	setMonitoring(on && !tab.outputs.isEmpty());
+}
+
+/* Not sent out: taken off all the tracks. */
+void Mediaboard::setListenSends(obs_source_t *src, TabSettings &t)
+{
+	uint32_t mixers = obs_source_get_audio_mixers(src);
+	if (!t.listenSend) {
+		if (mixers)
+			t.listenMixers = mixers;
+		obs_source_set_audio_mixers(src, 0);
+		return;
+	}
+	if (!mixers)
+		obs_source_set_audio_mixers(src, t.listenMixers ? t.listenMixers : 0x3F);
+	if (BoardOutput::monitorOnly(src))
+		BoardOutput::setMonitored(src, true);
+}
+
+bool Mediaboard::listenSends(obs_source_t *src)
+{
+	return !src || (obs_source_get_audio_mixers(src) != 0 && !BoardOutput::monitorOnly(src));
 }
 
 /* The words of OBS when it has them (33 and later). */
@@ -2961,6 +4005,7 @@ void Mediaboard::fillListenMenu(QMenu *menu)
 		menu->clear();
 		if (obs_obj_invalid(source))
 			return;
+		addTabHeading(menu);
 		/* Boxes in the menu: it stays open, to choose several outputs. */
 		auto box = [&](const QString &text, bool checked, std::function<void(bool)> changed) {
 			return addMenuBox(menu, text, checked, changed);
@@ -2984,12 +4029,13 @@ void Mediaboard::fillListenMenu(QMenu *menu)
 				}
 				effect->setOpacity(used ? 1.0 : 0.45);
 			};
-			bool obs = listeners.empty() && (monitorObs || monitorsObs());
+			const QList<DeviceOutput::Device> outputs = cfg().outputs;
+			bool obs = outputs.isEmpty() && cfg().listenObs;
 			set(boxes->on, monitoring(), true);
-			set(boxes->obs, obs, listeners.empty());
+			set(boxes->obs, obs, outputs.isEmpty());
 			for (auto &o : boxes->outputs) {
-				bool chosen = std::any_of(listeners.begin(), listeners.end(), [&](const auto &l) {
-					return l->id == o.first.id || l->name == o.first.name;
+				bool chosen = std::any_of(outputs.begin(), outputs.end(), [&](const auto &d) {
+					return d.id == o.first.id || d.name == o.first.name;
 				});
 				set(o.second, chosen, !obs);
 			}
@@ -3017,10 +4063,9 @@ void Mediaboard::fillListenMenu(QMenu *menu)
 		QList<std::pair<DeviceOutput::Device, QString>> rows;
 		for (const DeviceOutput::Device &d : devices)
 			rows << std::make_pair(d, d.name);
-		for (auto &l : listeners)
-			if (!known.contains(l->id) && !known.contains(l->name))
-				rows << std::make_pair(DeviceOutput::Device{l->id, l->name},
-						       QTStr("ListenMissing").arg(l->name));
+		for (const DeviceOutput::Device &d : cfg().outputs)
+			if (!known.contains(d.id) && !known.contains(d.name))
+				rows << std::make_pair(d, QTStr("ListenMissing").arg(d.name));
 		for (const auto &row : rows) {
 			DeviceOutput::Device d = row.first;
 			boxes->outputs.emplace_back(d, box(row.second, false, [this, d, refresh](bool on) {
@@ -3030,7 +4075,10 @@ void Mediaboard::fillListenMenu(QMenu *menu)
 		}
 		refresh();
 		menu->addSeparator();
-		QCheckBox *send = box(QTStr("ListenSend"), listenSends(), [this](bool on) { setListenSends(on); });
+		QCheckBox *send = box(QTStr("ListenSend"), cfg().listenSend, [this](bool on) {
+			cfg().listenSend = on;
+			routeNow();
+		});
 		send->setToolTip(QTStr("ListenSend.Tip"));
 	});
 }
@@ -3040,12 +4088,31 @@ void Mediaboard::fillListenMenu(QMenu *menu)
 /* Adds the files of the folder that the group doesn't have. With onlyNew,
  * files that were already seen are left out, so a media removed from the
  * board doesn't come back by itself. Nothing is ever removed. */
-int Mediaboard::refreshFolder(QListWidgetItem *header, bool onlyNew)
+void Mediaboard::refreshFolder(QListWidgetItem *header, bool onlyNew)
 {
-	QDir dir(header->data(FolderRole).toString());
-	if (header->data(FolderRole).toString().isEmpty() || !dir.exists())
-		return 0;
+	const QString folder = header->data(FolderRole).toString(), group = header->text();
+	if (folder.isEmpty())
+		return;
+	auto files = std::make_shared<QList<FolderFile>>();
+	FileJobs::post(
+		this,
+		[folder, files]() {
+			QDir dir(folder);
+			for (const QFileInfo &fi :
+			     dir.entryInfoList(QDir::Files | QDir::Readable, QDir::Name | QDir::IgnoreCase))
+				if (isSupportedFile(fi.fileName()))
+					files->append({fi.fileName(), fi.absoluteFilePath(), fi.size()});
+		},
+		[this, folder, group, files, onlyNew]() {
+			/* The list can have changed meanwhile. */
+			QListWidgetItem *now = findGroup(group);
+			if (now && now->data(FolderRole).toString() == folder && !files->isEmpty())
+				addFromFolder(now, *files, onlyNew);
+		});
+}
 
+void Mediaboard::addFromFolder(QListWidgetItem *header, const QList<FolderFile> &found, bool onlyNew)
+{
 	QStringList known = header->data(FolderKnownRole).toStringList();
 	QSet<QString> present;
 	for (const QString &u : groupUuids(header))
@@ -3053,48 +4120,49 @@ int Mediaboard::refreshFolder(QListWidgetItem *header, bool onlyNew)
 			present.insert(QFileInfo(o->getPath()).absoluteFilePath());
 
 	QStringList files;
-	for (const QFileInfo &fi : dir.entryInfoList(QDir::Files | QDir::Readable, QDir::Name | QDir::IgnoreCase)) {
-		QString path = fi.absoluteFilePath();
-		if (!isSupportedFile(path) || (onlyNew && known.contains(fi.fileName())))
+	for (const FolderFile &file : found) {
+		const QString &path = file.path;
+		if (onlyNew && known.contains(file.name))
 			continue;
 		if (onlyNew) {
 			/* Still being copied: wait until its size settles. */
 			auto size = folderSizes.find(path);
-			if (fi.size() == 0 || size == folderSizes.end() || *size != fi.size()) {
-				folderSizes[path] = fi.size();
+			if (file.size == 0 || size == folderSizes.end() || *size != file.size) {
+				folderSizes[path] = file.size;
 				folderTimer.start();
 				continue;
 			}
 			folderSizes.erase(size);
 		}
-		if (!known.contains(fi.fileName()))
-			known << fi.fileName();
+		if (!known.contains(file.name))
+			known << file.name;
 		if (!present.contains(path))
 			files << path;
 	}
 	header->setData(FolderKnownRole, known);
 	if (files.isEmpty())
-		return 0;
+		return;
 
 	QListWidgetItem *current = ui->list->currentItem();
 	QList<QListWidgetItem *> selected = ui->list->selectedItems();
 	{
 		QSignalBlocker block(ui->list);
 		bool loading = loadingMedia;
-		loadingMedia = true; /* added at the end, then moved to the group */
+		loadingMedia = addingFolder = true; /* added at the end, then moved to the group */
 		for (const QString &path : files) {
 			MediaObj *obj = add(QFileInfo(path).fileName(), path);
 			if (QListWidgetItem *it = findItem(obj))
 				it->setData(MediaRenameDelegate::MemberRole, header->text());
 		}
 		loadingMedia = loading;
+		addingFolder = false;
 		ui->list->clearSelection();
 		ui->list->setCurrentItem(current, QItemSelectionModel::NoUpdate);
 		for (QListWidgetItem *it : selected)
 			it->setSelected(true);
 	}
 	normalizeGroups();
-	return (int)files.size();
+	applyGroupVisibility();
 }
 
 void Mediaboard::refreshFolders()
@@ -3114,9 +4182,22 @@ void Mediaboard::watchFolders()
 	for (int i = 0; i < ui->list->count(); i++) {
 		QListWidgetItem *it = ui->list->item(i);
 		QString path = it->data(FolderRole).toString();
-		if (isGroupItem(it) && it->data(FolderAutoRole).toBool() && QDir(path).exists())
+		if (isGroupItem(it) && it->data(FolderAutoRole).toBool() && !path.isEmpty())
 			wanted << path;
 	}
+	auto there = std::make_shared<QStringList>();
+	FileJobs::post(
+		this,
+		[wanted, there]() {
+			for (const QString &path : wanted)
+				if (QDir(path).exists())
+					*there << path;
+		},
+		[this, there]() { watchOnly(*there); });
+}
+
+void Mediaboard::watchOnly(const QStringList &wanted)
+{
 	QStringList watched = folderWatcher.directories();
 	for (const QString &path : watched)
 		if (!wanted.contains(path))
@@ -3155,8 +4236,8 @@ void Mediaboard::addFolder(const QString &path)
 {
 	QListWidgetItem *header = addGroup(uniqueGroupName(QDir(path).dirName()));
 	linkFolder(header, path);
+	normalizeGroups();
 	ui->list->scrollToItem(header);
-	applyGroupVisibility();
 }
 
 void Mediaboard::addFolderInteractive()
@@ -3229,6 +4310,108 @@ static QIcon toolbarIcon(bool headphones, const QColor &color, bool barred = fal
 	return icon;
 }
 
+/* What the list looks like now: lines, a filmstrip, or pads. */
+static QIcon displayIcon(int look, const QColor &color)
+{
+	QPixmap pixmap(64, 64);
+	pixmap.fill(Qt::transparent);
+	QPainter p(&pixmap);
+	p.setRenderHint(QPainter::Antialiasing);
+	p.scale(4.0, 4.0);
+	p.setPen(Qt::NoPen);
+	p.setBrush(color);
+	if (look == 0) {
+		for (double y : {3.0, 7.2, 11.4})
+			p.drawRoundedRect(QRectF(2, y, 12, 1.8), 0.9, 0.9);
+	} else if (look == 1) {
+		QPainterPath film;
+		film.setFillRule(Qt::OddEvenFill);
+		film.addRoundedRect(QRectF(1.5, 3, 13, 10), 1.2, 1.2);
+		for (double x : {3.0, 6.9, 10.8}) {
+			film.addRect(QRectF(x, 4.2, 2.2, 1.3));
+			film.addRect(QRectF(x, 10.5, 2.2, 1.3));
+		}
+		p.drawPath(film);
+	} else {
+		for (double x : {2.2, 8.6})
+			for (double y : {2.2, 8.6})
+				p.drawRoundedRect(QRectF(x, y, 5.2, 5.2), 1, 1);
+	}
+	p.end();
+	return QIcon(pixmap);
+}
+
+enum class Transport { Play, Pause, Stop };
+
+static QIcon transportIcon(Transport what, const QColor &color)
+{
+	/* The same icons as in OBS. */
+	QString name = what == Transport::Play ? "play" : what == Transport::Pause ? "pause" : "stop";
+	QString file = QString("theme:%1/media/media_%2.svg").arg(color.lightness() > 127 ? "Dark" : "Light", name);
+	if (QFile::exists(file)) {
+		QIcon icon(file);
+		if (!icon.pixmap(16, 16).isNull())
+			return icon;
+	}
+
+	QPixmap pixmap(64, 64);
+	pixmap.fill(Qt::transparent);
+	QPainter p(&pixmap);
+	p.setRenderHint(QPainter::Antialiasing);
+	p.scale(4.0, 4.0);
+	p.setPen(Qt::NoPen);
+	p.setBrush(color);
+	if (what == Transport::Play) {
+		p.drawPolygon(QPolygonF({{3.0, 1.5}, {14.0, 8.0}, {3.0, 14.5}}));
+	} else if (what == Transport::Pause) {
+		p.drawRoundedRect(QRectF(2, 1, 5, 14), 1, 1);
+		p.drawRoundedRect(QRectF(9, 1, 5, 14), 1, 1);
+	} else {
+		p.drawRoundedRect(QRectF(2, 2, 12, 12), 1.5, 1.5);
+	}
+	p.end();
+	return QIcon(pixmap);
+}
+
+void Mediaboard::updateTransport()
+{
+	if (!stopAction || !countIcon)
+		return;
+	QListWidgetItem *item = ui->list->currentItem();
+	const bool running = item && item->data(MediaRenameDelegate::ProgressRole).isValid();
+	const bool paused = running && item->data(MediaRenameDelegate::PausedRole).toBool();
+	bool canPlay = item && !running;
+	if (running)
+		canPlay = isGroupItem(item) ||
+			  !isStillSource(sourceForUuid(item->data(Qt::UserRole).toString())); /* no pause */
+	else if (item && isGroupItem(item))
+		canPlay = !item->data(MediaRenameDelegate::StillRole).toBool();
+
+	const bool pause = running && !paused && canPlay;
+	const QColor color = ui->list->palette().color(QPalette::Text);
+	const bool stopsAll = counter->underMouse();
+	const int state = (int)(color.rgb() & 0xFFFFFF) << 2 | (stopsAll ? 2 : 0) | (pause ? 1 : 0);
+	if (state != transportState) {
+		transportState = state;
+		playPauseAction->setIcon(transportIcon(pause ? Transport::Pause : Transport::Play, color));
+		stopAction->setIcon(transportIcon(Transport::Stop, color));
+		countIcon->setPixmap(transportIcon(stopsAll ? Transport::Stop : Transport::Play, color).pixmap(12, 12));
+	}
+	if (playPauseAction->isEnabled() != canPlay)
+		playPauseAction->setEnabled(canPlay);
+	/* Stop can always be pressed, even when nothing plays: it is how one
+	 * makes sure that the media is stopped. */
+	if (!stopAction->isEnabled())
+		stopAction->setEnabled(true);
+
+	const QString name = item ? item->text() + "\n" : QString();
+	const QString playTip = name + (running ? QTStr("HotkeyPause") : MainStr("ContextBar.MediaControls.PlayMedia"));
+	if (playPauseAction->toolTip() != playTip)
+		playPauseAction->setToolTip(playTip);
+	if (stopAction->toolTip() != name + QTStr("HotkeyStop"))
+		stopAction->setToolTip(name + QTStr("HotkeyStop"));
+}
+
 void Mediaboard::addToolbarMenus()
 {
 	removeButton = qobject_cast<QToolButton *>(ui->toolbar->widgetForAction(ui->actionRemove));
@@ -3276,54 +4459,249 @@ void Mediaboard::addToolbarMenus()
 	if (QToolButton *b = qobject_cast<QToolButton *>(ui->toolbar->widgetForAction(volumeAction)))
 		b->setPopupMode(QToolButton::DelayedPopup);
 	connect(volumeAction, &QAction::triggered, this, [this]() { setBoardMuted(!boardMuted()); });
-	for (QAction *a : {ui->actionAdd, ui->actionRemove, ui->actionEdit, listenAction, volumeAction})
+	std::tie(displayAction, displayMenu) = button(QTStr("Display"));
+	connect(displayMenu, &QMenu::aboutToShow, this, &Mediaboard::buildDisplayMenu);
+
+	for (QAction *a : {ui->actionAdd, ui->actionRemove, ui->actionEdit, listenAction, volumeAction, displayAction})
 		rightClick(a);
 	connect(menu, &QMenu::aboutToShow, this, [this, menu]() {
 		menu->clear();
-		if (obs_obj_invalid(source))
+		if (!strip())
 			return;
-		menu->addAction(QTStr("BoardVolume").arg(boardName).replace("&", "&&"))->setEnabled(false);
-		addPercentWidget(
-			menu, QString(), 100,
-			[this]() { return (int)std::lround(obs_source_get_volume(source) * 100.0f); },
-			[this](int v) { setBoardVolume(v); });
-		addMenuBox(menu, MainStr("Mute"), obs_source_muted(source), [this](bool on) { setBoardMuted(on); });
+		menu->addAction(QTStr("BoardVolume").arg(title()).replace("&", "&&"))->setEnabled(false);
+		addLevelWidget(menu, QString(), 1.0, obs_source_get_volume(strip()),
+			       [this](double v) { obs_source_set_volume(strip(), (float)v); });
+		addMenuBox(menu, MainStr("Mute"), boardMuted(), [this](bool on) { setBoardMuted(on); });
 	});
 }
 
 void Mediaboard::setVolumes(const QStringList &uuids, int percent)
 {
-	for (const QString &u : uuids) {
-		if (MediaObj *o = MediaObj::findByUUID(u)) {
-			o->setVolume((float)percent / 100.0f);
-			applyVolume(o);
+	for (const QString &u : uuids)
+		setLevel(MediaObj::findByUUID(u), percent / 100.0);
+}
+
+/* ---------- Settings of the tabs ---------- */
+
+int Mediaboard::tabIndex(const QString &id)
+{
+	int i = 0;
+	while (i < tabs.size() && tabs[i].id != id)
+		i++;
+	return i;
+}
+
+QString Mediaboard::tabName()
+{
+	return tabs.value(tabIndex(currentTab)).name;
+}
+
+/* The tab of a media; the shown one for a media that just left the list. */
+QString Mediaboard::tabOf(const QString &uuid)
+{
+	if (!uuid.isEmpty())
+		for (int i = 0; i < ui->list->count(); i++)
+			if (ui->list->item(i)->data(Qt::UserRole).toString() == uuid)
+				return ui->list->item(i)->data(TabRole).toString();
+	return currentTab;
+}
+
+QStringList Mediaboard::tabUuids()
+{
+	QStringList out;
+	for (const QString &uuid : allMediaUuids())
+		if (tabOf(uuid) == currentTab)
+			out << uuid;
+	return out;
+}
+
+bool Mediaboard::excludedOn(const QString &tab, const QString &scene)
+{
+	const TabSettings &t = tabSettings[tab];
+	std::string name = scene.toStdString();
+	if (name.empty())
+		return false;
+	return t.excludeScenes.count(name) > 0 || (!t.includeScenes.empty() && !t.includeScenes.count(name));
+}
+
+void Mediaboard::applyGains()
+{
+	for (obs_source_t *src : activeSources())
+		applyGain(src);
+}
+
+/* Which tab the settings below are for. */
+void Mediaboard::addTabHeading(QMenu *menu)
+{
+	if (tabs.size() > 1)
+		menu->addAction(QTStr("TabSettings").arg(tabName()).replace("&", "&&"))->setEnabled(false);
+}
+
+/* forUndo: without what is not undone (monitoring, mute, sorting). */
+void Mediaboard::writeTab(obs_data_t *data, const TabSettings &t, bool forUndo)
+{
+	obs_data_set_bool(data, "allow_overlap", t.allowOverlap);
+	obs_data_set_bool(data, "stack_by_list", t.stackByList);
+	obs_data_set_bool(data, "auto_crossfade", t.autoCrossfade);
+	obs_data_set_int(data, "crossfade_ms", t.crossfadeMs);
+	obs_data_set_int(data, "scene_switch", t.sceneSwitch);
+	obs_data_set_bool(data, "link_fades", t.linkFades);
+	obs_data_set_int(data, "fade_in_ms", t.fadeInMs);
+	obs_data_set_int(data, "fade_out_ms", t.fadeOutMs);
+	obs_data_set_bool(data, "click_select_mode", t.clickSelectMode);
+	obs_data_set_bool(data, "double_click_toggle", t.doubleClickToggle);
+	obs_data_set_bool(data, "double_click_pause", t.doubleClickPause);
+	obs_data_set_bool(data, "hide_covers", t.hideCovers);
+	obs_data_set_bool(data, "hide_extensions", t.hideExtensions);
+	obs_data_set_bool(data, "grid_mode", t.grid);
+	obs_data_set_bool(data, "filmstrip", t.filmstrip);
+	obs_data_set_bool(data, "strip_full", t.stripFull);
+	obs_data_set_bool(data, "strip_names", t.stripNames);
+	for (bool include : {false, true}) {
+		OBSDataArrayAutoRelease list = obs_data_array_create();
+		for (const std::string &name : include ? t.includeScenes : t.excludeScenes) {
+			OBSDataAutoRelease d = obs_data_create();
+			obs_data_set_string(d, "name", name.c_str());
+			obs_data_array_push_back(list, d);
+		}
+		obs_data_set_array(data, include ? "include_scenes" : "exclude_scenes", list);
+	}
+	if (forUndo)
+		return;
+	obs_data_set_int(data, "strip_height", t.stripHeight);
+	obs_data_set_int(data, "pad_width", t.padWidth);
+	obs_data_set_int(data, "sort", t.sort);
+	obs_data_set_bool(data, "listen", t.listen);
+	obs_data_set_int(data, "listen_mixers", t.listenMixers);
+	obs_data_set_bool(data, "listen_send", t.listenSend);
+	obs_data_set_bool(data, "monitor_obs", t.listenObs);
+	OBSDataArrayAutoRelease outputs = obs_data_array_create();
+	for (const DeviceOutput::Device &o : t.outputs) {
+		OBSDataAutoRelease d = obs_data_create();
+		obs_data_set_string(d, "id", QT_TO_UTF8(o.id));
+		obs_data_set_string(d, "name", QT_TO_UTF8(o.name));
+		obs_data_array_push_back(outputs, d);
+	}
+	obs_data_set_array(data, "monitor_devices", outputs);
+}
+
+/* What is not in the data stays as it is. */
+void Mediaboard::readTab(obs_data_t *data, TabSettings &t)
+{
+	auto has = [data](const char *key) {
+		return obs_data_has_user_value(data, key) || obs_data_has_default_value(data, key);
+	};
+	auto flag = [&](const char *key, bool &value) {
+		if (has(key))
+			value = obs_data_get_bool(data, key);
+	};
+	auto number = [&](const char *key, int &value) {
+		if (has(key))
+			value = (int)obs_data_get_int(data, key);
+	};
+	flag("allow_overlap", t.allowOverlap);
+	flag("stack_by_list", t.stackByList);
+	flag("auto_crossfade", t.autoCrossfade);
+	number("crossfade_ms", t.crossfadeMs);
+	number("scene_switch", t.sceneSwitch);
+	t.sceneSwitch = std::clamp<int>(t.sceneSwitch, SceneKeep, SceneLeave);
+	flag("link_fades", t.linkFades);
+	number("fade_in_ms", t.fadeInMs);
+	number("fade_out_ms", t.fadeOutMs);
+	flag("click_select_mode", t.clickSelectMode);
+	flag("double_click_toggle", t.doubleClickToggle);
+	flag("double_click_pause", t.doubleClickPause);
+	flag("hide_covers", t.hideCovers);
+	flag("hide_extensions", t.hideExtensions);
+	flag("grid_mode", t.grid);
+	flag("filmstrip", t.filmstrip);
+	flag("strip_full", t.stripFull);
+	flag("strip_names", t.stripNames);
+	t.stripFull |= !t.stripNames;
+	number("strip_height", t.stripHeight);
+	number("pad_width", t.padWidth);
+	for (bool include : {false, true}) {
+		const char *key = include ? "include_scenes" : "exclude_scenes";
+		if (!has(key))
+			continue;
+		std::set<std::string> &scenes = include ? t.includeScenes : t.excludeScenes;
+		scenes.clear();
+		OBSDataArrayAutoRelease list = obs_data_get_array(data, key);
+		for (size_t i = 0; i < obs_data_array_count(list); i++) {
+			OBSDataAutoRelease d = obs_data_array_item(list, i);
+			scenes.insert(obs_data_get_string(d, "name"));
 		}
 	}
+	number("sort", t.sort);
+	t.sort = std::clamp(t.sort, -1, 2);
+	flag("listen", t.listen);
+	flag("listen_send", t.listenSend);
+	if (has("listen_mixers"))
+		t.listenMixers = (uint32_t)obs_data_get_int(data, "listen_mixers");
+	flag("monitor_obs", t.listenObs);
+	OBSDataAutoRelease mixer = obs_data_get_obj(data, "mixer");
+	if (mixer)
+		t.mixer = mixer.Get();
+	if (has("monitor_devices")) {
+		t.outputs.clear();
+		OBSDataArrayAutoRelease list = obs_data_get_array(data, "monitor_devices");
+		for (size_t i = 0; i < obs_data_array_count(list); i++) {
+			OBSDataAutoRelease d = obs_data_array_item(list, i);
+			t.outputs << DeviceOutput::Device{QT_UTF8(obs_data_get_string(d, "id")),
+							  QT_UTF8(obs_data_get_string(d, "name"))};
+		}
+		std::sort(t.outputs.begin(), t.outputs.end(), [](const auto &a, const auto &b) { return a.id < b.id; });
+	}
+}
+
+/* A new tab is like a new board: with the settings chosen for those. */
+Mediaboard::TabSettings Mediaboard::newTabSettings()
+{
+	TabSettings t;
+	OBSDataAutoRelease d = PluginSettings::defaults();
+	readTab(d, t);
+	t.listen = obs_data_get_bool(d, "monitoring");
+	return t;
+}
+
+/* The settings are in the data; what follows from them. */
+void Mediaboard::applyTabs()
+{
+	applyLook();
+	applyCoverFilter();
+	applyGains();
+	applyStacking();
+	applyOutput();
+	routeNow();
 }
 
 bool Mediaboard::boardMuted()
 {
-	return !obs_obj_invalid(source) && obs_source_muted(source);
+	return strip() && obs_source_muted(strip());
 }
 
 void Mediaboard::setBoardMuted(bool mute)
 {
-	if (!obs_obj_invalid(source))
-		obs_source_set_muted(source, mute);
+	if (strip())
+		obs_source_set_muted(strip(), mute);
 	updateToolbarIcons();
+	updateTabMarks();
 }
 
 void Mediaboard::updateToolbarIcons()
 {
+	updateTransport();
 	bool listening = monitoring();
 	QList<QListWidgetItem *> rows = ui->list->selectedItems();
 	bool group = rows.size() == 1 && rows.first() == ui->list->currentItem() && isGroupItem(rows.first());
 	bool muted = boardMuted();
-	QString tip = boardName + "\n" + QTStr("VolumeTip");
+	QString tip = title() + "\n" + QTStr("VolumeTip");
 	if (volumeAction->toolTip() != tip)
 		volumeAction->setToolTip(tip);
 	QColor color = ui->list->palette().color(QPalette::Text);
-	int state = (int)(color.rgb() & 0xFFFFFF) << 3 | (muted ? 4 : 0) | (listening ? 1 : 0) | (group ? 2 : 0);
+	const int look = cfg().grid ? 2 : cfg().filmstrip ? 1 : 0;
+	int state = (int)(color.rgb() & 0xFFFFFF) << 3 | (muted ? 4 : 0) | (listening ? 1 : 0) | (group ? 2 : 0) |
+		    look << 27;
 	if (state == toolbarState)
 		return;
 	toolbarState = state;
@@ -3335,6 +4713,7 @@ void Mediaboard::updateToolbarIcons()
 				.arg(listening ? " QToolButton { background-color: #1E8528; border-color: #1E8528; }"
 					       : ""));
 	volumeAction->setIcon(toolbarIcon(false, color, muted));
+	displayAction->setIcon(displayIcon(look, color));
 	if (removeButton) {
 		removeButton->setMenu(group ? removeMenu : nullptr);
 		removeButton->setPopupMode(group ? QToolButton::InstantPopup : QToolButton::DelayedPopup);
@@ -3367,10 +4746,13 @@ QByteArray Mediaboard::boardState(bool forCompare)
 	for (int i = 0; i < ui->list->count(); i++) {
 		QListWidgetItem *it = ui->list->item(i);
 		OBSDataAutoRelease row = obs_data_create();
+		obs_data_set_string(row, "tab", QT_TO_UTF8(it->data(TabRole).toString()));
 		if (isGroupItem(it)) {
 			obs_data_set_string(row, "header", QT_TO_UTF8(it->text()));
 			obs_data_set_string(row, "folder", QT_TO_UTF8(it->data(FolderRole).toString()));
 			obs_data_set_bool(row, "folder_auto", it->data(FolderAutoRole).toBool());
+			obs_data_set_bool(row, "loop", it->data(MediaRenameDelegate::LoopRole).toBool());
+			obs_data_set_int(row, "image_seconds", it->data(ImageTimeRole).toInt());
 			if (!forCompare) {
 				obs_data_set_bool(row, "collapsed",
 						  it->data(MediaRenameDelegate::CollapsedRole).toBool());
@@ -3389,28 +4771,38 @@ QByteArray Mediaboard::boardState(bool forCompare)
 		obs_data_array_push_back(rows, row);
 	}
 	obs_data_set_array(state, "rows", rows);
+	saveTabs(state, true);
 	obs_data_set_string(state, "board", QT_TO_UTF8(dockId));
-	obs_data_set_bool(state, "allow_overlap", allowOverlap);
-	obs_data_set_bool(state, "stack_by_list", stackByList);
-	obs_data_set_bool(state, "auto_crossfade", autoCrossfade);
-	obs_data_set_int(state, "crossfade_ms", crossfadeMs);
-	obs_data_set_int(state, "fade_in_ms", fadeInMs);
-	obs_data_set_int(state, "fade_out_ms", fadeOutMs);
-	obs_data_set_bool(state, "click_select_mode", clickSelectMode);
-	obs_data_set_bool(state, "double_click_toggle", doubleClickToggle);
-	obs_data_set_bool(state, "double_click_pause", doubleClickPause);
 	return QByteArray(obs_data_get_json(state));
 }
 
 void Mediaboard::undoCallback(const char *data)
 {
 	OBSDataAutoRelease state = obs_data_create_from_json(data);
+	/* A tab that went to another board: both, first the one that loses it. */
+	OBSDataArrayAutoRelease both = obs_data_get_array(state, "boards");
+	for (size_t i = 0; i < obs_data_array_count(both); i++) {
+		OBSDataAutoRelease one = obs_data_array_item(both, i);
+		undoCallback(obs_data_get_json(one));
+	}
 	QString id = QT_UTF8(obs_data_get_string(state, "board"));
 	for (Mediaboard *b : boards) {
 		if (b->dockId == id && !b->deleted) {
 			b->restoreState(data);
+			if (obs_data_get_bool(state, "board_leaves") && !b->boardId.isEmpty())
+				QTimer::singleShot(0, b, [b]() { b->destroyBoard(); });
 			return;
 		}
+	}
+	/* It went away with its last tab. */
+	QString name = QT_UTF8(obs_data_get_string(state, "board_name"));
+	if (name.isEmpty() || !id.startsWith("MediaboardDock_"))
+		return;
+	if (Mediaboard *b = createBoard(id.mid(15), name)) {
+		b->applyDefaults();
+		b->createSource();
+		b->restoreState(data);
+		b->restorePlace();
 	}
 }
 
@@ -3444,15 +4836,13 @@ void Mediaboard::restoreState(const char *json)
 		return;
 	hideVolumeOverlay();
 
-	allowOverlap = obs_data_get_bool(state, "allow_overlap");
-	stackByList = obs_data_get_bool(state, "stack_by_list");
-	autoCrossfade = obs_data_get_bool(state, "auto_crossfade");
-	crossfadeMs = (int)obs_data_get_int(state, "crossfade_ms");
-	fadeInMs = (int)obs_data_get_int(state, "fade_in_ms");
-	fadeOutMs = (int)obs_data_get_int(state, "fade_out_ms");
-	clickSelectMode = obs_data_get_bool(state, "click_select_mode");
-	doubleClickToggle = obs_data_get_bool(state, "double_click_toggle");
-	doubleClickPause = obs_data_get_bool(state, "double_click_pause");
+	{
+		OBSDataAutoRelease saved = obs_data_create();
+		obs_data_apply(saved, state);
+		obs_data_set_string(saved, "current_tab", QT_TO_UTF8(currentTab));
+		obs_data_set_bool(saved, "last_tab_front", lastTabFront);
+		loadTabs(saved, TabSettings(cfg()));
+	}
 
 	QListWidgetItem *current = ui->list->currentItem();
 	QString currentUuid = current ? current->data(Qt::UserRole).toString() : QString();
@@ -3478,6 +4868,9 @@ void Mediaboard::restoreState(const char *json)
 			if (obs_data_has_user_value(row, "header")) {
 				QListWidgetItem *header = addGroup(QT_UTF8(obs_data_get_string(row, "header")),
 								   obs_data_get_bool(row, "collapsed"));
+				header->setData(TabRole, QT_UTF8(obs_data_get_string(row, "tab")));
+				header->setData(MediaRenameDelegate::LoopRole, obs_data_get_bool(row, "loop"));
+				header->setData(ImageTimeRole, (int)obs_data_get_int(row, "image_seconds"));
 				QString folder = QT_UTF8(obs_data_get_string(row, "folder"));
 				if (!folder.isEmpty()) {
 					header->setData(FolderRole, folder);
@@ -3501,6 +4894,7 @@ void Mediaboard::restoreState(const char *json)
 				it->setData(Qt::UserRole, uuid);
 			}
 			it->setData(MediaRenameDelegate::MemberRole, QT_UTF8(obs_data_get_string(row, "group")));
+			it->setData(TabRole, QT_UTF8(obs_data_get_string(row, "tab")));
 			ui->list->addItem(it);
 			if (obj->getPath() != path) {
 				obj->setPath(path);
@@ -3523,12 +4917,18 @@ void Mediaboard::restoreState(const char *json)
 			if (obs_source_t *src = sourceForUuid(it.key()))
 				hardStop(src);
 			delete it.value();
-			if (MediaObj *obj = MediaObj::findByUUID(it.key()))
+			if (MediaObj *obj = MediaObj::findByUUID(it.key())) {
+				/* Right now: another board may take this media over. */
 				obj->deleteLater();
+				QCoreApplication::sendPostedEvents(obj, QEvent::DeferredDelete);
+			}
 		}
 	}
 	normalizeGroups();
-	applyOutput();
+	QListWidgetItem *now = ui->list->currentItem();
+	if (!now || now->data(TabRole).toString() != currentTab)
+		selectFirst();
+	applyTabs();
 	updateActions();
 	watchFolders();
 	updateProgress();
@@ -3552,9 +4952,9 @@ int Mediaboard::currentSort(const QString &group)
 	QList<QListWidgetItem *> rows;
 	for (int i = 0; i < ui->list->count(); i++)
 		rows << ui->list->item(i);
-	if (!sortKeys.contains(group))
+	int key = group.isEmpty() ? cfg().sort : sortKeys.value(group, -1);
+	if (key < 0)
 		return -1;
-	int key = sortKeys.value(group);
 	if ((SortKey)key == SortKey::Length) { /* not measured again since OBS started */
 		for (MediaObj *o : mediaObjects())
 			if (!isImageFile(o->getPath()) && QFileInfo::exists(o->getPath()) && !lengthKnown(o->getPath()))
@@ -3569,7 +4969,7 @@ void Mediaboard::addSortMenu(QMenu *parentMenu, QListWidgetItem *header)
 	QString group = header ? header->text() : QString();
 	addMenuChoice(menu, {QTStr("SortName"), QTStr("SortLength"), QTStr("SortType")}, currentSort(group),
 		      [this, group](int i) {
-			      sortKeys[group] = i;
+			      (group.isEmpty() ? cfg().sort : sortKeys[group]) = i;
 			      if ((SortKey)i == SortKey::Length)
 				      sortByLength(group);
 			      else
@@ -3627,11 +5027,22 @@ QList<QListWidgetItem *> Mediaboard::sortedRows(const QString &group, SortKey ke
 		else
 			members[it->data(MediaRenameDelegate::MemberRole).toString()] << it;
 	}
+	/* Only what is in the shown tab, the others keep their places. */
+	auto sortShown = [&](QList<QListWidgetItem *> &items) {
+		QList<QListWidgetItem *> shown;
+		for (QListWidgetItem *it : items)
+			if (it->data(TabRole).toString() == currentTab)
+				shown << it;
+		shown = sorted(shown);
+		for (QListWidgetItem *&it : items)
+			if (it->data(TabRole).toString() == currentTab)
+				it = shown.takeFirst();
+	};
 	for (auto it = members.begin(); it != members.end(); ++it)
 		if (group.isEmpty() || it.key() == group)
-			it.value() = sorted(it.value());
+			sortShown(it.value());
 	if (group.isEmpty() && key == SortKey::Name)
-		headers = sorted(headers);
+		sortShown(headers);
 	QList<QListWidgetItem *> order;
 	QList<QListWidgetItem *> loose = members.take(QString());
 	for (QListWidgetItem *it : rows) {
@@ -3668,6 +5079,7 @@ void Mediaboard::sortMedia(const QString &group, SortKey key)
 void Mediaboard::sortByLength(const QString &group)
 {
 	lengthGroup = group;
+	lengthTab = currentTab;
 	lengthSort = true;
 	for (const QString &u : allMediaUuids()) {
 		MediaObj *o = MediaObj::findByUUID(u);
@@ -3966,6 +5378,9 @@ QStringList Mediaboard::selectedUuids()
 /* Makes a row current without losing a multiple selection. */
 void Mediaboard::selectRow(QListWidgetItem *item)
 {
+	/* Started from a hotkey or a remote command: the tab stays. */
+	if (item && item->data(TabRole).toString() != currentTab)
+		return;
 	if (selectedRows().size() > 1)
 		ui->list->setCurrentItem(item, QItemSelectionModel::NoUpdate);
 	else
@@ -3990,11 +5405,22 @@ void Mediaboard::addSelectionMenu(QMenu *menu)
 					   if (MediaObj *o = MediaObj::findByUUID(u))
 						   setMediaLoop(o, on);
 			   });
-		addPercentWidget(
-			menu, QTStr("SoundVolume"), 200,
-			[first]() { return (int)std::lround(first->getVolume() * 100.0f); },
-			[this, uuids](int v) { setVolumes(uuids, v); });
+		QStringList heard;
+		for (MediaObj *o : media) {
+			if (!hasSound(o))
+				continue;
+			if (heard.isEmpty())
+				first = o;
+			heard << o->getUUID();
+		}
+		if (!heard.isEmpty())
+			addLevelWidget(menu, QTStr("SoundVolume"), MostVolume, levelFor(first, sceneNow),
+				       [this, heard](double v) {
+					       for (const QString &u : heard)
+						       setLevel(MediaObj::findByUUID(u), v);
+				       });
 		menu->addSeparator();
+		addTransitionMenu(menu, uuids);
 		addFadesMenu(menu, uuids, title);
 		addMediaSceneMenus(menu->addMenu(QTStr("Scenes")), uuids);
 	}
@@ -4008,6 +5434,7 @@ void Mediaboard::addSelectionMenu(QMenu *menu)
 	QMenu *mediaMenu = menu->addMenu(QTStr("Media"));
 	mediaMenu->addAction(MainStr("Duplicate"), this, &Mediaboard::on_actionDuplicate_triggered);
 	addMoveToGroupMenu(mediaMenu, items);
+	addMoveToTabMenu(mediaMenu, items);
 	mediaMenu->addSeparator();
 	mediaMenu->addAction(MainStr("Remove") + "...", this, &Mediaboard::on_actionRemove_triggered);
 	menu->addSeparator();
@@ -4024,11 +5451,9 @@ void Mediaboard::newGroupFromSelection()
 	if (items.isEmpty())
 		return;
 
-	bool ok = false;
-	QString name = QInputDialog::getText(this, QTStr("NewGroupFromSelection"), QTStr("NewGroup.Text"),
-					     QLineEdit::Normal, uniqueGroupName(QTStr("Group")), &ok)
-			       .trimmed();
-	if (!ok || name.isEmpty())
+	const QString name =
+		askName(this, QTStr("NewGroupFromSelection"), QTStr("NewGroup.Text"), uniqueGroupName(QTStr("Group")));
+	if (name.isEmpty())
 		return;
 
 	/* The group takes the place of its first media. */
@@ -4050,9 +5475,7 @@ void Mediaboard::newGroupFromSelection()
 void Mediaboard::removeSelection()
 {
 	QList<QListWidgetItem *> rows = selectedRows();
-	if (QMessageBox::question(this, MainStr("ConfirmRemove.Title"),
-				  MainStr("ConfirmRemove.TextMultiple").arg(rows.size()),
-				  QMessageBox::Yes | QMessageBox::No) != QMessageBox::Yes)
+	if (!confirmed(this, MainStr("ConfirmRemove.Title"), MainStr("ConfirmRemove.TextMultiple").arg(rows.size())))
 		return;
 	for (QListWidgetItem *it : rows) {
 		if (isGroupItem(it)) {
@@ -4114,6 +5537,7 @@ OBSDataArray Mediaboard::saveMedia()
 
 		OBSDataAutoRelease settings = obs_data_create();
 		obs_data_set_string(settings, "group", QT_TO_UTF8(group));
+		obs_data_set_string(settings, "tab", QT_TO_UTF8(item->data(TabRole).toString()));
 		saveMediaSettings(settings, obj);
 		obs_data_array_push_back(array, settings);
 	};
@@ -4140,6 +5564,16 @@ void Mediaboard::saveMediaSettings(obs_data_t *settings, MediaObj *obj)
 	obs_data_set_int(settings, "fade_out_ms", obj->getFadeOut());
 	obs_data_set_int(settings, "dim_percent", obj->getDimPercent());
 	obs_data_set_bool(settings, "auto_play", obj->getAutoPlay());
+	obs_data_set_int(settings, "scene_switch", obj->getSceneSwitch());
+	obs_data_set_int(settings, "scene_fade_ms", obj->getSceneFade());
+	OBSDataArrayAutoRelease levels = obs_data_array_create();
+	for (auto it = obj->getSceneVolumes().cbegin(); it != obj->getSceneVolumes().cend(); ++it) {
+		OBSDataAutoRelease d = obs_data_create();
+		obs_data_set_string(d, "name", QT_TO_UTF8(it.key()));
+		obs_data_set_double(d, "volume", it.value());
+		obs_data_array_push_back(levels, d);
+	}
+	obs_data_set_array(settings, "scene_volumes", levels);
 	if (!obj->getPosition().isEmpty()) {
 		OBSDataAutoRelease position = obs_data_create_from_json(obj->getPosition().constData());
 		obs_data_set_obj(settings, "position", position);
@@ -4185,11 +5619,22 @@ void Mediaboard::loadMediaSettings(MediaObj *obj, obs_data_t *settings)
 	obj->setTrim(obs_data_get_int(settings, "trim_start"), obs_data_get_int(settings, "trim_end"));
 	/* Older versions had one fade setting for the whole board. */
 	obj->setFades(obs_data_has_user_value(settings, "fade_in_ms") ? (int)obs_data_get_int(settings, "fade_in_ms")
-								      : fadeInMs,
+								      : cfg().fadeInMs,
 		      obs_data_has_user_value(settings, "fade_out_ms") ? (int)obs_data_get_int(settings, "fade_out_ms")
-								       : fadeOutMs);
+								       : cfg().fadeOutMs);
 	obj->setDimPercent((int)obs_data_get_int(settings, "dim_percent"));
 	obj->setAutoPlay(obs_data_get_bool(settings, "auto_play"));
+	obs_data_set_default_int(settings, "scene_switch", -1);
+	obs_data_set_default_int(settings, "scene_fade_ms", -1);
+	obj->setSceneSwitch(std::clamp<int>((int)obs_data_get_int(settings, "scene_switch"), -1, SceneLeave));
+	obj->setSceneFade((int)obs_data_get_int(settings, "scene_fade_ms"));
+	obj->getSceneVolumes().clear();
+	OBSDataArrayAutoRelease levels = obs_data_get_array(settings, "scene_volumes");
+	for (size_t j = 0; j < obs_data_array_count(levels); j++) {
+		OBSDataAutoRelease d = obs_data_array_item(levels, j);
+		obj->getSceneVolumes()[QT_UTF8(obs_data_get_string(d, "name"))] =
+			std::clamp(obs_data_get_double(d, "volume"), 0.0, MostVolume);
+	}
 	OBSDataAutoRelease position = obs_data_get_obj(settings, "position");
 	obj->setPosition(position ? QByteArray(obs_data_get_json(position)) : QByteArray());
 	for (bool include : {false, true}) {
@@ -4215,8 +5660,8 @@ void Mediaboard::save(OBSData saveData)
 	OBSDataArray array = saveMedia();
 	obs_data_set_array(saveData, "mediaboard_array", array);
 
-	if (!obs_obj_invalid(source)) {
-		OBSDataAutoRelease sourceData = obs_save_source(source);
+	OBSDataAutoRelease sourceData = saveStrip(tabs.first().id);
+	if (sourceData) {
 		/* As the older versions know it: they can open it too. */
 		obs_data_set_string(sourceData, "id", "ffmpeg_source");
 		obs_data_set_string(sourceData, "versioned_id", "ffmpeg_source");
@@ -4226,7 +5671,13 @@ void Mediaboard::save(OBSData saveData)
 	if (deleted)
 		obs_data_erase(saveData, "mediaboard_source");
 	obs_data_set_bool(saveData, "deleted", deleted);
+	/* On the board too, for older versions: the settings of the first tab. */
+	const TabSettings first = tabSettings[tabs.first().id];
+	writeTab(saveData, first, false);
+	obs_data_set_bool(saveData, "monitor_devices_on", first.listen && !first.outputs.isEmpty());
 	OBSDataAutoRelease sorts = obs_data_create();
+	if (first.sort >= 0)
+		obs_data_set_int(sorts, " ", first.sort);
 	for (auto it = sortKeys.cbegin(); it != sortKeys.cend(); ++it)
 		obs_data_set_int(sorts, QT_TO_UTF8(QString(" " + it.key())), it.value());
 	obs_data_set_obj(saveData, "sorts", sorts);
@@ -4234,7 +5685,9 @@ void Mediaboard::save(OBSData saveData)
 	obs_data_set_bool(saveData, "dock_floating", dock->isFloating());
 	obs_data_set_string(saveData, "dock_geometry", dock->saveGeometry().toBase64().constData());
 	obs_data_set_int(saveData, "dock_area", window->dockWidgetArea(dock));
-	obs_data_set_bool(saveData, "grid_mode", ui->list->GetGridMode());
+	saveTabs(saveData, false);
+	obs_data_set_string(saveData, "current_tab", QT_TO_UTF8(currentTab));
+	obs_data_set_bool(saveData, "last_tab_front", lastTabFront);
 
 	MediaObj *obj = getCurrentMediaObj();
 
@@ -4242,45 +5695,6 @@ void Mediaboard::save(OBSData saveData)
 		obs_data_set_string(saveData, "current_sound", QT_TO_UTF8(obj->getName()));
 
 	obs_data_set_bool(saveData, "use_countdown", ui->mediaControls->countDownTimer);
-
-	obs_data_set_bool(saveData, "allow_overlap", allowOverlap);
-	obs_data_set_bool(saveData, "stack_by_list", stackByList);
-	obs_data_set_bool(saveData, "auto_crossfade", autoCrossfade);
-	obs_data_set_int(saveData, "crossfade_ms", crossfadeMs);
-	obs_data_set_bool(saveData, "link_fades", linkFades);
-	obs_data_set_int(saveData, "fade_in_ms", fadeInMs);
-	obs_data_set_int(saveData, "fade_out_ms", fadeOutMs);
-	obs_data_set_bool(saveData, "click_select_mode", clickSelectMode);
-	obs_data_set_bool(saveData, "double_click_toggle", doubleClickToggle);
-	obs_data_set_bool(saveData, "double_click_pause", doubleClickPause);
-	OBSDataArrayAutoRelease outputs = obs_data_array_create();
-	for (auto &l : listeners) {
-		OBSDataAutoRelease d = obs_data_create();
-		obs_data_set_string(d, "id", QT_TO_UTF8(l->id));
-		obs_data_set_string(d, "name", QT_TO_UTF8(l->name));
-		obs_data_array_push_back(outputs, d);
-	}
-	obs_data_set_array(saveData, "monitor_devices", outputs);
-	obs_data_set_bool(saveData, "monitor_devices_on", listenersOn);
-	obs_data_set_bool(saveData, "monitor_obs", monitorObs);
-	obs_data_set_int(saveData, "listen_mixers", listenMixers);
-	obs_data_set_bool(saveData, "hide_covers", hideCovers);
-
-	OBSDataArrayAutoRelease excludes = obs_data_array_create();
-	for (const auto &name : excludeScenes) {
-		OBSDataAutoRelease obj = obs_data_create();
-		obs_data_set_string(obj, "name", name.c_str());
-		obs_data_array_push_back(excludes, obj);
-	}
-	obs_data_set_array(saveData, "exclude_scenes", excludes);
-
-	OBSDataArrayAutoRelease includes = obs_data_array_create();
-	for (const auto &name : includeScenes) {
-		OBSDataAutoRelease obj = obs_data_create();
-		obs_data_set_string(obj, "name", name.c_str());
-		obs_data_array_push_back(includes, obj);
-	}
-	obs_data_set_array(saveData, "include_scenes", includes);
 
 	obs_data_set_string(saveData, "board_name", QT_TO_UTF8(boardName));
 
@@ -4291,7 +5705,10 @@ void Mediaboard::save(OBSData saveData)
 			continue;
 		OBSDataAutoRelease g = obs_data_create();
 		obs_data_set_string(g, "name", QT_TO_UTF8(item->text()));
+		obs_data_set_string(g, "tab", QT_TO_UTF8(item->data(TabRole).toString()));
 		obs_data_set_bool(g, "collapsed", item->data(MediaRenameDelegate::CollapsedRole).toBool());
+		obs_data_set_bool(g, "loop", item->data(MediaRenameDelegate::LoopRole).toBool());
+		obs_data_set_int(g, "image_seconds", item->data(ImageTimeRole).toInt());
 		int before = 0;
 		for (int j = 0; j < i; j++) {
 			QListWidgetItem *o = ui->list->item(j);
@@ -4315,54 +5732,13 @@ void Mediaboard::save(OBSData saveData)
 		obs_data_set_obj(saveData, "scene_item_transform", savedTransform);
 }
 
-void Mediaboard::loadSource(OBSData saveData)
-{
-	OBSDataAutoRelease sourceData = obs_data_get_obj(saveData, "mediaboard_source");
-
-	if (sourceData) {
-		obs_data_set_obj(sourceData, "settings", nullptr);
-		obs_data_set_string(sourceData, "id", BoardOutput::Id);
-		obs_data_set_string(sourceData, "versioned_id", BoardOutput::Id);
-		source = obs_load_source(sourceData);
-		obs_source_set_hidden(source, true);
-
-		if (obs_obj_invalid(source))
-			return;
-		/* Older versions played a media on this source. */
-		for (const char *name : {"Mediaboard Volume", "Mediaboard Hide Covers", "Media Board Fade",
-					 "Soundboard Volume", "Soundboard Hide Covers"})
-			removeLegacyFilter(source, name);
-	}
-}
-
-void Mediaboard::loadListeners(obs_data_t *data)
-{
-	listeners.clear();
-	OBSDataArrayAutoRelease outputs = obs_data_get_array(data, "monitor_devices");
-	for (size_t i = 0; i < obs_data_array_count(outputs); i++) {
-		OBSDataAutoRelease d = obs_data_array_item(outputs, i);
-		auto l = std::make_unique<Listener>();
-		l->id = QT_UTF8(obs_data_get_string(d, "id"));
-		l->name = QT_UTF8(obs_data_get_string(d, "name"));
-		listeners.push_back(std::move(l));
-	}
-}
-
 void Mediaboard::applyDefaults()
 {
+	for (const BoardTabs::Tab &tab : tabs)
+		tabSettings[tab.id] = newTabSettings();
 	OBSDataAutoRelease d = PluginSettings::defaults();
-	allowOverlap = obs_data_get_bool(d, "allow_overlap");
-	stackByList = obs_data_get_bool(d, "stack_by_list");
-	autoCrossfade = obs_data_get_bool(d, "auto_crossfade");
-	crossfadeMs = (int)obs_data_get_int(d, "crossfade_ms");
-	clickSelectMode = obs_data_get_bool(d, "click_select_mode");
-	doubleClickToggle = obs_data_get_bool(d, "double_click_toggle");
-	doubleClickPause = obs_data_get_bool(d, "double_click_pause");
-	hideCovers = obs_data_get_bool(d, "hide_covers");
-	ui->list->SetGridMode(obs_data_get_bool(d, "grid_mode"));
-	loadListeners(d);
-	monitorObs = listeners.empty();
-	monitoringLater = obs_data_get_bool(d, "monitoring");
+	lastTabFront = obs_data_get_bool(d, "last_tab_front");
+	applyTabs();
 	undoReady = false;
 }
 
@@ -4388,15 +5764,40 @@ void Mediaboard::load(OBSData saveData)
 	if (!savedName.isEmpty())
 		setBoardName(savedName);
 
-	/* Fades of older versions (one setting for the whole board). */
-	fadeInMs = (int)obs_data_get_int(saveData, "fade_in_ms");
-	fadeOutMs = (int)obs_data_get_int(saveData, "fade_out_ms");
-
 	savedTransform = obs_data_get_obj(saveData, "scene_item_transform");
 
-	if (!deleted)
-		loadSource(saveData);
-
+	/* Older versions had these settings for the whole board. */
+	TabSettings whole;
+	readTab(saveData, whole);
+	OBSDataAutoRelease mixer = obs_data_get_obj(saveData, "mediaboard_source");
+	bool single = false; /* one source for all the tabs */
+	if (mixer && !deleted) {
+		whole.listen = whole.listen || obs_data_get_int(mixer, "monitoring_type") != OBS_MONITORING_TYPE_NONE;
+		whole.listenSend = whole.listenSend && (!obs_data_has_user_value(mixer, "mixers") ||
+							obs_data_get_int(mixer, "mixers") != 0);
+		OBSDataAutoRelease copy = obs_data_create();
+		obs_data_apply(copy, mixer);
+		obs_data_erase(copy, "uuid");
+		obs_data_erase(copy, "name");
+		whole.mixer = copy.Get();
+		single = true;
+	}
+	whole.listen = whole.listen || obs_data_get_bool(saveData, "monitor_devices_on");
+	sortKeys.clear();
+	QHash<QString, int> tabSorts;
+	OBSDataAutoRelease sorts = obs_data_get_obj(saveData, "sorts");
+	for (obs_data_item_t *item = obs_data_first(sorts); item; obs_data_item_next(&item)) {
+		QString key = QT_UTF8(obs_data_item_get_name(item)).mid(1);
+		int value = std::clamp((int)obs_data_item_get_int(item), 0, 2);
+		if (key.isEmpty())
+			whole.sort = value;
+		else
+			sortKeys[key] = value;
+	}
+	tabSettings.clear();
+	loadTabs(saveData, whole);
+	if (single && tabSettings[tabs.first().id].mixer == whole.mixer)
+		tabSettings[tabs.first().id].mixer = mixer.Get();
 	OBSDataArrayAutoRelease array = obs_data_get_array(saveData, "mediaboard_array");
 	loadMedia(array.Get());
 
@@ -4411,6 +5812,7 @@ void Mediaboard::load(OBSData saveData)
 			OBSDataAutoRelease settings = obs_data_array_item(array, i);
 			sounds[i]->setData(MediaRenameDelegate::MemberRole,
 					   QT_UTF8(obs_data_get_string(settings, "group")));
+			sounds[i]->setData(TabRole, QT_UTF8(obs_data_get_string(settings, "tab")));
 		}
 
 		/* Each group comes after a number of media without group (older
@@ -4431,6 +5833,9 @@ void Mediaboard::load(OBSData saveData)
 				header->setData(FolderKnownRole, QT_UTF8(obs_data_get_string(gd, "folder_known"))
 									 .split("\n", Qt::SkipEmptyParts));
 			}
+			header->setData(TabRole, QT_UTF8(obs_data_get_string(gd, "tab")));
+			header->setData(MediaRenameDelegate::LoopRole, obs_data_get_bool(gd, "loop"));
+			header->setData(ImageTimeRole, (int)obs_data_get_int(gd, "image_seconds"));
 			headers.push_back({header, pos});
 		}
 		QSet<QString> names;
@@ -4469,7 +5874,7 @@ void Mediaboard::load(OBSData saveData)
 			ui->list->takeItem(0);
 		for (QListWidgetItem *it : order)
 			ui->list->addItem(it);
-		applyGroupVisibility();
+		normalizeGroups();
 	}
 
 	/* An import leaves the dock where it is. */
@@ -4492,68 +5897,21 @@ void Mediaboard::load(OBSData saveData)
 		dock->setFloating(floating);
 	}
 
-	obs_data_set_default_bool(saveData, "grid_mode", false);
-	bool grid = obs_data_get_bool(saveData, "grid_mode");
-	ui->list->SetGridMode(grid);
-
 	QString lastSound = obs_data_get_string(saveData, "current_sound");
-
-	if (!lastSound.isEmpty()) {
-		MediaObj *obj = findByName(lastSound);
-		QListWidgetItem *item = obj ? findItem(obj) : nullptr;
-
-		if (item)
-			ui->list->setCurrentItem(item);
-		else
-			ui->list->setCurrentRow(0);
-	} else {
-		ui->list->setCurrentRow(0);
-	}
+	MediaObj *last = lastSound.isEmpty() ? nullptr : findByName(lastSound);
+	QListWidgetItem *lastItem = last ? findItem(last) : nullptr;
+	if (lastItem && lastItem->data(TabRole).toString() == currentTab)
+		ui->list->setCurrentItem(lastItem);
+	else
+		selectFirst();
 
 	bool countdown = obs_data_get_bool(saveData, "use_countdown");
 	ui->mediaControls->countDownTimer = countdown;
 
-	obs_data_set_default_bool(saveData, "allow_overlap", true);
-	allowOverlap = obs_data_get_bool(saveData, "allow_overlap");
-	obs_data_set_default_bool(saveData, "stack_by_list", true);
-	stackByList = obs_data_get_bool(saveData, "stack_by_list");
-	autoCrossfade = obs_data_get_bool(saveData, "auto_crossfade");
-	obs_data_set_default_int(saveData, "crossfade_ms", 1000);
-	crossfadeMs = (int)obs_data_get_int(saveData, "crossfade_ms");
-	linkFades = obs_data_get_bool(saveData, "link_fades");
-	clickSelectMode = obs_data_get_bool(saveData, "click_select_mode");
-	obs_data_set_default_bool(saveData, "double_click_toggle", true);
-	doubleClickToggle = obs_data_get_bool(saveData, "double_click_toggle");
-	doubleClickPause = obs_data_get_bool(saveData, "double_click_pause");
-	loadListeners(saveData);
-	listenersOn = obs_data_get_bool(saveData, "monitor_devices_on");
-	obs_data_set_default_bool(saveData, "monitor_obs", true);
-	monitorObs = obs_data_get_bool(saveData, "monitor_obs");
-	listenMixers = (uint32_t)obs_data_get_int(saveData, "listen_mixers");
-	sortKeys.clear();
-	OBSDataAutoRelease sorts = obs_data_get_obj(saveData, "sorts");
-	for (obs_data_item_t *item = obs_data_first(sorts); item; obs_data_item_next(&item))
-		sortKeys[QT_UTF8(obs_data_item_get_name(item)).mid(1)] =
-			std::clamp((int)obs_data_item_get_int(item), 0, 2);
 	folderTimer.start(); /* once the media are there */
 	cues.clear();
 	undoReady = false; /* what was loaded is the first state */
-	hideCovers = obs_data_get_bool(saveData, "hide_covers");
-
-	excludeScenes.clear();
-	OBSDataArrayAutoRelease excludes = obs_data_get_array(saveData, "exclude_scenes");
-	for (size_t i = 0; i < obs_data_array_count(excludes); i++) {
-		OBSDataAutoRelease obj = obs_data_array_item(excludes, i);
-		excludeScenes.insert(obs_data_get_string(obj, "name"));
-	}
-
-	includeScenes.clear();
-	OBSDataArrayAutoRelease includes = obs_data_get_array(saveData, "include_scenes");
-	for (size_t i = 0; i < obs_data_array_count(includes); i++) {
-		OBSDataAutoRelease obj = obs_data_array_item(includes, i);
-		includeScenes.insert(obs_data_get_string(obj, "name"));
-	}
-	applyOutput();
+	applyTabs();
 }
 
 void Mediaboard::clear()
@@ -4562,9 +5920,9 @@ void Mediaboard::clear()
 	ui->mediaControls->SetSource(nullptr);
 	hideVolumeOverlay();
 	replaces.clear();
-	listeners.clear();
-	listenersOn = false;
-	monitorObs = true;
+	groupRuns.clear();
+	while (!strips.empty())
+		dropStrip(strips.begin()->first, false);
 	folderTimer.stop();
 	undoReady = false;
 	sortKeys.clear();
@@ -4592,21 +5950,12 @@ void Mediaboard::clear()
 	scene = nullptr;
 	savedTransform = nullptr;
 	placed.clear();
-	BoardOutput::setMedia(source, {});
 	BoardOutput::setScene(source, nullptr);
 	source = nullptr;
 	player = nullptr;
 
 	prevPath = "";
 	mainUuid.clear();
-	excludeScenes.clear();
-	includeScenes.clear();
-	allowOverlap = true;
-	stackByList = true;
-	autoCrossfade = false;
-	crossfadeMs = 1000;
-	linkFades = false;
-
 	for (int i = 0; i < ui->list->count(); i++) {
 		QListWidgetItem *item = ui->list->item(i);
 		QString uuid = item->data(Qt::UserRole).toString();
@@ -4617,6 +5966,8 @@ void Mediaboard::clear()
 	}
 
 	ui->list->clear();
+	tabSettings.clear();
+	loadTabs(nullptr, TabSettings());
 
 	updateActions();
 }
@@ -4638,9 +5989,24 @@ void Mediaboard::play(MediaObj *obj)
 	QString path = obj->getPath();
 	QString uuid = obj->getUUID();
 
-	/* The media that fades out keeps its source, the new one gets another. */
-	bool forceVoice = !allowOverlap && isMainActive() && mainUuid != uuid && fadeOutFor(player) > 0 &&
-			  obs_source_media_get_state(player) == OBS_MEDIA_STATE_PLAYING;
+	/* The tab is off on this scene. */
+	if (excludedOn(tabOf(uuid), sceneNow))
+		return;
+
+	/* One at a time, and its group is playing: the group goes on from there. */
+	if (!tabSettings[tabOf(uuid)].allowOverlap) {
+		QListWidgetItem *item = findItem(obj);
+		auto run = groupRuns.find(item ? item->data(MediaRenameDelegate::MemberRole).toString() : QString());
+		if (run != groupRuns.end() && run->uuid != uuid) {
+			run->uuid = uuid;
+			run->startedAt = QDateTime::currentMSecsSinceEpoch();
+			run->seen = run->held = false;
+		}
+	}
+
+	/* The one that leaves keeps its source until the new one is there. */
+	bool forceVoice = !tabSettings[tabOf(uuid)].allowOverlap && tabOf(mainUuid) == tabOf(uuid) && isMainActive() &&
+			  mainUuid != uuid && obs_source_media_get_state(player) == OBS_MEDIA_STATE_PLAYING;
 	startNow(obj, forceVoice);
 }
 
@@ -4661,6 +6027,8 @@ void Mediaboard::startNow(MediaObj *obj, bool forceVoice)
 	QString uuid = obj->getUUID();
 	QListWidgetItem *item = findItem(obj);
 	obs_source_t *started = nullptr;
+	QString tab = tabOf(uuid);
+	bool alone = !tabSettings[tab].allowOverlap;
 
 	bool still = isImageFile(path);
 	for (auto &v : voices) {
@@ -4680,46 +6048,61 @@ void Mediaboard::startNow(MediaObj *obj, bool forceVoice)
 		break;
 	}
 
-	if (!started && !still && !allowOverlap && !forceVoice && isMainActive() && mainUuid != uuid)
+	if (!started && !still && alone && !forceVoice && isMainActive() && mainUuid != uuid && tabOf(mainUuid) == tab)
 		releaseMain();
 
+	/* In a group: ready since the end of the previous one came near. */
+	const bool keeps = keepsLast(uuid);
+	forceVoice = forceVoice || preloaded(uuid);
+	if (forceVoice && !started && mainUuid == uuid && !isMainActive())
+		mainUuid.clear();
+
 	bool onMain = false;
-	if (!started && (still || (isMainActive() && mainUuid != uuid))) {
+	if (!started && (still || forceVoice || (isMainActive() && mainUuid != uuid))) {
 		/* Pictures have their own source; and the main source may be busy. */
 		started = playOnVoice(obj);
 		if (started)
 			beginStart(started);
 	} else if (!started) {
-		started = source;
+		started = player.Get();
 		onMain = true;
 		storePositions();
 		mainUuid = uuid;
 		mainStartedAt = QDateTime::currentMSecsSinceEpoch();
+		updateMix(); /* maybe of another tab now */
 		applyPosition(player, obj);
-		if (prevPath == path) {
+		setCoverFilter(player, path);
+		if (prevPath == path && mainKeeps == keeps) {
 			obs_source_media_restart(player);
 			beginStart(player);
 		} else {
+			const bool same = prevPath == path;
 			prevPath = path;
+			mainKeeps = keeps;
 			unseekable.erase(player.Get());
-			setCoverFilter(player, path);
 
 			OBSDataAutoRelease settings = obs_data_create();
 			obs_data_set_bool(settings, "looping", obj->loopEnabled());
 			obs_data_set_string(settings, "local_file", QT_TO_UTF8(path));
 			obs_data_set_bool(settings, "is_local_file", true);
 			obs_data_set_bool(settings, "restart_on_activate", false);
+			obs_data_set_bool(settings, "clear_on_media_end", !keeps);
 			obs_source_update(player, settings);
+			if (same) /* the same file: it is not opened again */
+				obs_source_media_restart(player);
 			beginStart(player);
 		}
 	}
 
+	if (started && keeps && !still)
+		keepers.insert(started);
 	if (started) {
 		startOrder[started] = ++startCounter;
-		if (!allowOverlap) {
+		startedAt[started] = QDateTime::currentMSecsSinceEpoch();
+		if (alone) {
 			std::vector<obs_source_t *> olds;
 			for (obs_source_t *src : activeSources())
-				if (src != started && uuidForSource(src) != uuid)
+				if (src != started && uuidForSource(src) != uuid && tabOf(uuidForSource(src)) == tab)
 					olds.push_back(src);
 			replaces[started] = olds; /* see engineTick */
 		}
@@ -4764,6 +6147,7 @@ MediaObj *Mediaboard::add(const QString &name_, const QString &path)
 
 	QListWidgetItem *item = new QListWidgetItem(name);
 	item->setData(Qt::UserRole, obj->getUUID());
+	item->setData(TabRole, currentTab);
 
 	/* A new media goes right after the selected one (same group); when
 	 * loading, the saved order is kept. */
@@ -4780,11 +6164,16 @@ MediaObj *Mediaboard::add(const QString &name_, const QString &path)
 		normalizeGroups();
 	} else {
 		ui->list->addItem(item);
+		if (!loadingMedia)
+			normalizeGroups();
 	}
 	ui->list->setCurrentItem(item);
 
 	connectMedia(obj);
 
+	if (!loadingMedia || addingFolder)
+		addedNow.insert(path);
+	MediaStrips::instance().forget(path);
 	updateItemTooltip(obj);
 	updateActions();
 
@@ -4837,6 +6226,14 @@ void Mediaboard::on_actionEdit_triggered()
 	prevPath = "";
 }
 
+QRect Mediaboard::filmRect(QListWidgetItem *item)
+{
+	if (!item || isGroupItem(item) || !ui->list->stripsShown())
+		return QRect();
+	return ui->list->stripRect(ui->list->itemRect(item),
+				   MediaRenameDelegate::indentFor(ui->list->indexFromItem(item), false));
+}
+
 void Mediaboard::on_list_itemClicked()
 {
 	/* Shift or Ctrl (Cmd on macOS): select several rows. */
@@ -4861,45 +6258,10 @@ void Mediaboard::on_list_itemClicked()
 
 	MediaObj *obj = getCurrentMediaObj();
 
-	if (clickSelectMode) {
-		/* Trial mode: a click only selects; clicking again on the selected
-		 * sound while it plays moves the playhead to the clicked position. */
-		/* The click that selected the sound doesn't move the playhead. */
-		qint64 now = QDateTime::currentMSecsSinceEpoch();
-		bool justSelected = now - selectionChangedAt < 600;
+	if (cfg().clickSelectMode) {
+		/* A click only selects: the playhead is moved with the bar under
+		 * the list, never by mistake. */
 		bindControls();
-
-		/* The release that ends a double click is not a seek. */
-		if (justSelected || !obj || now - lastDoubleClickAt < QApplication::doubleClickInterval())
-			return;
-
-		QString uuid = obj->getUUID();
-		obs_source_t *src = sourceForUuid(uuid);
-		if (!src || isProblemMedia(obj, src))
-			return; /* those use the seek bar under the list */
-
-		obs_media_state state = obs_source_media_get_state(src);
-		if (state != OBS_MEDIA_STATE_PLAYING && state != OBS_MEDIA_STATE_PAUSED)
-			return;
-
-		QListWidgetItem *item = findItem(obj);
-		QRect rect = ui->list->itemRect(item);
-		int right = std::min(rect.right(), ui->list->viewport()->width() - 1);
-		/* Same area as the progress fill (after the group indent). */
-		int left = rect.left() + 1 +
-			   MediaRenameDelegate::indentFor(ui->list->indexFromItem(item), ui->list->GetGridMode());
-		QPoint pos = ui->list->viewport()->mapFromGlobal(QCursor::pos());
-		double fraction = std::clamp((double)(pos.x() - left) / std::max(1, right - 1 - left), 0.0, 1.0);
-
-		if (doubleClickToggle) {
-			/* Wait a moment: this click may be the start of a double
-			 * click (which stops the sound instead). */
-			pendingSeekUuid = uuid;
-			pendingSeekFraction = fraction;
-			pendingSeekTimer.start(QApplication::doubleClickInterval());
-		} else {
-			doSeek(uuid, fraction);
-		}
 		return;
 	}
 
@@ -4917,25 +6279,91 @@ obs_source_t *Mediaboard::sourceForUuid(const QString &uuid)
 	return nullptr;
 }
 
-void Mediaboard::doSeek(const QString &uuid, double fraction)
+/* After a seek, OBS gives the previous time, then 0 until the picture is there
+ * (in pause: until it plays again): up to a few seconds for heavy videos. */
+int64_t Mediaboard::timeOf(obs_source_t *src)
 {
-	obs_source_t *src = sourceForUuid(uuid);
-	if (!src)
-		return;
+	const int64_t time = obs_source_media_get_time(src);
+	auto it = seeks.find(src);
+	if (it == seeks.end())
+		return time;
 
-	obs_media_state state = obs_source_media_get_state(src);
-	if (state != OBS_MEDIA_STATE_PLAYING && state != OBS_MEDIA_STATE_PAUSED)
-		return;
-
-	int64_t duration = obs_source_media_get_duration(src);
-	int64_t begin = 0, end = duration;
-	if (MediaObj *o = MediaObj::findByUUID(uuid)) {
-		begin = o->getTrimStart();
-		if (o->getTrimEnd() > 0)
-			end = duration > 0 ? std::min(o->getTrimEnd(), duration) : o->getTrimEnd();
+	Seek &seek = it->second;
+	const qint64 now = QDateTime::currentMSecsSinceEpoch();
+	const obs_media_state state = obs_source_media_get_state(src);
+	if (state == OBS_MEDIA_STATE_PAUSED) {
+		seek.playsSince = 0;
+		return seek.target;
 	}
-	if (end > begin)
-		obs_source_media_set_time(src, begin + (int64_t)(fraction * (double)(end - begin)));
+	if (state != OBS_MEDIA_STATE_PLAYING) {
+		seeks.erase(it);
+		return time;
+	}
+	if (!seek.playsSince)
+		seek.playsSince = now;
+	const qint64 played = now - seek.playsSince;
+
+	const int64_t step = time - seek.lastTime;
+	if (step < 0 || step > 1000)
+		seek.movesSince = 0;
+	else if (step > 0 && !seek.movesSince)
+		seek.movesSince = now;
+	seek.lastTime = time;
+
+	/* Close to it: there, or still the previous time. Only a time that goes
+	 * on for a while tells. */
+	const bool close = time >= seek.target - 500 && time <= seek.target + played + 500;
+	const bool settled = seek.movesSince && now - seek.movesSince > (close ? 1500 : 600);
+	if (settled || played > 15000) {
+		seeks.erase(it);
+		return time;
+	}
+	return close ? time : seek.target;
+}
+
+/* For the display: a media that starts further than 0 is already there. */
+int64_t Mediaboard::shownTime(obs_source_t *src)
+{
+	const int64_t time = timeOf(src);
+	if (!pendingStarts.count(src) || unseekable.count(src))
+		return time;
+	return std::max(time, startPoint(MediaObj::findByUUID(uuidForSource(src))));
+}
+
+/* OBS only goes to key frames: the closest one, or -1 (and why) if it is too
+ * far away. */
+int64_t Mediaboard::reachable(const QString &path, int64_t ms)
+{
+	auto facts = isAudioFile(path) ? nullptr : MediaStrips::instance().facts(path);
+	if (!facts)
+		return ms;
+	int64_t at = facts->reachable(ms);
+	if (at < 0)
+		QToolTip::showText(QCursor::pos(), QTStr("NoKeyFrame").arg("0:00"), ui->list->viewport(), QRect(),
+				   8000);
+	return at;
+}
+
+void Mediaboard::seekTo(obs_source_t *src, int64_t ms)
+{
+	ms = reachable(pathForSource(src), ms);
+	if (ms < 0)
+		return;
+	obs_source_media_set_time(src, ms);
+	seeks[src] = {ms};
+	updateProgress();
+}
+
+/* A media that doesn't play: where it will start. */
+void Mediaboard::setCue(MediaObj *obj, int64_t ms)
+{
+	ms = reachable(obj->getPath(), ms);
+	if (ms < 0)
+		return;
+	if (ms > obj->getTrimStart())
+		cues[obj->getUUID()] = ms;
+	else
+		cues.remove(obj->getUUID());
 	updateProgress();
 }
 
@@ -4948,7 +6376,7 @@ void Mediaboard::setCoverFilter(obs_source_t *src, const QString &path)
 
 	const char *name = "Mediaboard Hide Covers";
 	removeLegacyFilter(src, "Soundboard Hide Covers");
-	bool wanted = hideCovers && isAudioFile(path);
+	bool wanted = cfgFor(src).hideCovers && isAudioFile(path);
 	obs_source_t *filter = obs_source_get_filter_by_name(src, name);
 
 	if (wanted && !filter) {
@@ -5083,23 +6511,449 @@ void Mediaboard::applyVolume(MediaObj *obj)
 	updateItemTooltip(obj);
 }
 
+/* Pictures, and videos without an audio track: no volume for them. */
+bool Mediaboard::hasSound(MediaObj *obj)
+{
+	if (!obj || isImageFile(obj->getPath()))
+		return false;
+	auto facts = MediaStrips::instance().facts(obj->getPath());
+	return !facts || facts->sound;
+}
+
+/* The file was read in the background. */
+void Mediaboard::factsReady(const QString &path)
+{
+	for (int i = 0; i < ui->list->count(); i++) {
+		MediaObj *obj = MediaObj::findByUUID(ui->list->item(i)->data(Qt::UserRole).toString());
+		if (obj && obj->getPath() == path)
+			updateItemTooltip(obj);
+	}
+	if (!addedNow.remove(path))
+		return;
+	auto facts = MediaStrips::instance().facts(path);
+	if (facts && facts->exists && facts->fewKeyFrames())
+		fewKeys << QFileInfo(path).fileName();
+	if (addedNow.isEmpty() && !fewKeys.isEmpty())
+		QTimer::singleShot(300, this, &Mediaboard::warnFewKeyFrames);
+}
+
+/* Once for all the files that were just added; never during a live. */
+void Mediaboard::warnFewKeyFrames()
+{
+	QStringList names = fewKeys;
+	fewKeys.clear();
+	OBSDataAutoRelease settings = PluginSettings::load();
+	if (names.isEmpty() || obs_data_get_bool(settings, "no_key_frames_warning") ||
+	    obs_frontend_streaming_active() || obs_frontend_recording_active())
+		return;
+	names.removeDuplicates();
+	const int more = (int)names.size() - 8;
+	if (more > 0) {
+		names = names.mid(0, 8);
+		names << QString("+ %1").arg(more);
+	}
+	QDialog *box = new QDialog(window());
+	box->setWindowTitle(QTStr("FewKeyFrames.Title"));
+	box->setAttribute(Qt::WA_DeleteOnClose);
+	QVBoxLayout *layout = new QVBoxLayout(box);
+	layout->setContentsMargins(20, 18, 20, 16);
+	layout->setSpacing(10);
+	auto paragraph = [&](const QString &text) {
+		QLabel *label = new QLabel(text, box);
+		label->setWordWrap(true);
+		label->setMinimumWidth(420);
+		layout->addWidget(label);
+		return label;
+	};
+	QLabel *title = paragraph("<b>" + QTStr("FewKeyFrames.Title").toHtmlEscaped() + "</b>");
+	QFont large = title->font();
+	large.setPointSizeF(large.pointSizeF() * 1.25);
+	title->setFont(large);
+	paragraph(QTStr("FewKeyFrames.Text"));
+	QString list;
+	for (const QString &name : names)
+		list += QString::fromUtf8("\u2022 ") + name + "\n";
+	QLabel *files = paragraph(list.trimmed());
+	files->setTextFormat(Qt::PlainText);
+	files->setContentsMargins(12, 2, 0, 2);
+	paragraph("<b>" + QTStr("FewKeyFrames.Advice").toHtmlEscaped() + "</b>");
+	QLabel *advice = paragraph(
+		QString::fromUtf8("\u2022 %1\n\u2022 %2").arg(QTStr("FewKeyFrames.H264"), QTStr("FewKeyFrames.ProRes")));
+	advice->setContentsMargins(12, 2, 0, 6);
+	QCheckBox *never = new QCheckBox(QTStr("DontShowAgain"), box);
+	layout->addWidget(never);
+	QDialogButtonBox *buttons = new QDialogButtonBox(box);
+	QPushButton *guide = buttons->addButton(QTStr("EncodingGuide"), QDialogButtonBox::ActionRole);
+	connect(guide, &QPushButton::clicked, box, []() { PluginSettings::openEncodingGuide(); });
+	QPushButton *ok = buttons->addButton(MainStr("OK"), QDialogButtonBox::AcceptRole);
+	connect(ok, &QPushButton::clicked, box, &QDialog::accept);
+	ok->setDefault(true);
+	layout->addWidget(buttons);
+	connect(box, &QDialog::finished, never, [never]() {
+		if (!never->isChecked())
+			return;
+		OBSDataAutoRelease s = PluginSettings::load();
+		obs_data_set_bool(s, "no_key_frames_warning", true);
+		PluginSettings::save(s);
+	});
+	box->setModal(false);
+	box->show();
+}
+
+QStringList Mediaboard::mediaPaths()
+{
+	QStringList out;
+	for (const QString &uuid : allUuidsHere())
+		if (MediaObj *obj = MediaObj::findByUUID(uuid))
+			out << obj->getPath();
+	return out;
+}
+
+QStringList Mediaboard::allUuidsHere()
+{
+	QStringList out;
+	for (int i = 0; i < ui->list->count(); i++)
+		if (!isGroupItem(ui->list->item(i)))
+			out << ui->list->item(i)->data(Qt::UserRole).toString();
+	return out;
+}
+
+/* For the window of OBS that lists the missing files: those of a tab, given
+ * through its source in the Audio Mixer. */
+obs_missing_files_t *Mediaboard::missingFiles(obs_source_t *src)
+{
+	obs_missing_files_t *files = obs_missing_files_create();
+	for (Mediaboard *b : boards) {
+		for (auto &st : b->strips) {
+			if (st.second->source.Get() != src)
+				continue;
+			for (const QString &uuid : b->allUuidsHere()) {
+				MediaObj *obj = MediaObj::findByUUID(uuid);
+				if (!obj || b->tabOf(uuid) != st.first || QFileInfo::exists(obj->getPath()))
+					continue;
+				/* OBS keeps the pointer: these ids stay. */
+				static std::set<std::string> ids;
+				const char *id = ids.insert(uuid.toStdString()).first->c_str();
+				obs_missing_files_add_file(files, obs_missing_file_create(QT_TO_UTF8(obj->getPath()),
+											  &Mediaboard::fileFound,
+											  OBS_MISSING_FILE_SOURCE, src,
+											  const_cast<char *>(id)));
+			}
+		}
+	}
+	return files;
+}
+
+/* Chosen in that window; empty: "clear", the media stays as it is. */
+void Mediaboard::fileFound(void *, const char *path, void *id)
+{
+	MediaObj *obj = MediaObj::findByUUID(QString(static_cast<const char *>(id)));
+	if (!obj || !path || !*path)
+		return;
+	MediaStrips::instance().forget(QT_UTF8(path));
+	obj->setPath(QT_UTF8(path));
+	for (Mediaboard *b : boards) {
+		if (!b->findItem(obj))
+			continue;
+		b->prevPath = "";
+		b->updateItemTooltip(obj);
+		b->ui->list->viewport()->update();
+	}
+}
+
+/* After a scene collection was loaded. OBS asks its own sources before ours
+ * are there: its window is opened again with all of them. */
+void Mediaboard::checkMissingFiles()
+{
+	/* OBS says several times that it loaded, mostly when it starts. */
+	static QTimer *later = nullptr;
+	if (!later) {
+		later = new QTimer(static_cast<QMainWindow *>(obs_frontend_get_main_window()));
+		later->setSingleShot(true);
+		later->setInterval(300);
+		QObject::connect(later, &QTimer::timeout, later, &Mediaboard::lookForMissingFiles);
+	}
+	later->start();
+}
+
+void Mediaboard::lookForMissingFiles()
+{
+	QStringList paths;
+	for (Mediaboard *b : boards)
+		paths << b->mediaPaths();
+	if (paths.isEmpty() || qApp->arguments().contains("--disable-missing-files-check"))
+		return;
+	auto missing = std::make_shared<bool>(false);
+	auto since = QDateTime::currentMSecsSinceEpoch();
+	QObject *window = static_cast<QMainWindow *>(obs_frontend_get_main_window());
+	FileJobs::post(
+		window,
+		[paths, missing]() {
+			for (const QString &path : paths)
+				if (!FileJobs::stopping() && !QFileInfo::exists(path))
+					*missing = true;
+		},
+		[missing, since, window]() {
+			QAction *action = window->findChild<QAction *>("actionShowMissingFiles");
+			if (!*missing || !action)
+				return;
+			QWidget *open = nullptr;
+			for (QWidget *w : QApplication::topLevelWidgets())
+				if (w->isVisible() && !strcmp(w->metaObject()->className(), "OBSMissingFiles"))
+					open = w;
+			/* It may already be in use. */
+			if (open && QDateTime::currentMSecsSinceEpoch() - since > 2500) {
+				QObject::connect(open, &QObject::destroyed, action, &QAction::trigger,
+						 Qt::QueuedConnection);
+				return;
+			}
+			if (open)
+				open->close();
+			QMetaObject::invokeMethod(action, &QAction::trigger, Qt::QueuedConnection);
+		});
+}
+
+/* The volume line of its waveform: where its volume is at this moment. */
+void Mediaboard::showLevel(QListWidgetItem *item)
+{
+	MediaObj *obj = MediaObj::findByUUID(item->data(Qt::UserRole).toString());
+	if (!obj || !ui->list->stripsShown())
+		return;
+	obs_source_t *src = sourceForUuid(obj->getUUID());
+	const double level = src ? levelNow(src) : levelFor(obj, sceneNow);
+	const QVariant shown = item->data(MediaRenameDelegate::LevelRole);
+	if (!shown.isValid() || std::fabs(shown.toDouble() - level) > 0.0005)
+		item->setData(MediaRenameDelegate::LevelRole, level);
+}
+
+QRect Mediaboard::waveRect(QListWidgetItem *item)
+{
+	QRect film = filmRect(item);
+	MediaObj *obj = film.isValid() ? MediaObj::findByUUID(item->data(Qt::UserRole).toString()) : nullptr;
+	if (!hasSound(obj))
+		return QRect();
+	film.setTop(film.bottom() + 1 - MediaStrips::instance().waveHeight(obj->getPath(), film.height()));
+	return film;
+}
+
+/* The media whose volume line is there; not in the lowest filmstrips. */
+MediaObj *Mediaboard::lineUnder(const QPoint &pos)
+{
+	QListWidgetItem *item = ui->list->itemUnder(pos);
+	const QRect wave = waveRect(item);
+	if (wave.height() < 12 || !wave.adjusted(0, -3, 0, 3).contains(pos))
+		return nullptr;
+	const double y = MediaRenameDelegate::lineAt(wave, item->data(MediaRenameDelegate::LevelRole).toDouble());
+	return std::fabs(pos.y() - y) <= 3 ? MediaObj::findByUUID(item->data(Qt::UserRole).toString()) : nullptr;
+}
+
 void Mediaboard::updateItemTooltip(MediaObj *obj)
 {
 	QListWidgetItem *item = findItem(obj);
 	if (!item)
 		return;
 
-	int percent = (int)std::lround(obj->getVolume() * 100.0f);
-	QString tip = QString("%1 - %2 %3%").arg(obj->getName(), QTStr("SoundVolume")).arg(percent);
+	auto facts = MediaStrips::instance().facts(obj->getPath());
+	item->setData(MediaRenameDelegate::MissingRole, facts && !facts->exists);
+	const bool sound = hasSound(obj);
+	QString tip = obj->getName();
+	if (sound)
+		tip += QString(" - %1 %2").arg(QTStr("SoundVolume"), PluginSettings::volumeText(obj->getVolume()));
 	if (obj->isTrimmed()) {
 		QString end = obj->getTrimEnd() > 0 ? MediaRenameDelegate::timerString(obj->getTrimEnd()).mid(1)
 						    : QString::fromUtf8("\u2026");
 		tip += QString::fromUtf8(" \u00B7 \u2702 %1 \u2192 %2")
 			       .arg(MediaRenameDelegate::timerString(obj->getTrimStart()).mid(1), end);
 	}
-	item->setToolTip(tip + "\n" + QTStr("LongPressTip"));
+	if (facts && !facts->exists)
+		tip += "\n" + QTStr("FileNotFound") + "\n" + QDir::toNativeSeparators(obj->getPath());
+	else if (facts && facts->fewKeyFrames())
+		tip += "\n" + QTStr("FewKeyFrames.Tip");
+	if (sound && !cfg().filmstrip)
+		tip += "\n" + QTStr("LongPressTip");
+	item->setToolTip(tip);
 	item->setData(MediaRenameDelegate::LoopRole, obj->loopEnabled());
 	item->setData(MediaRenameDelegate::StillRole, isImageFile(obj->getPath()));
+}
+
+/* A volume (amplitude), in the unit chosen in the settings. */
+QWidget *Mediaboard::volumeRow(QWidget *parent, QWidget *before, double most, double value,
+			       std::function<void(double)> set)
+{
+	static constexpr double Least = -60.0;
+	QWidget *w = new QWidget(parent);
+	QHBoxLayout *layout = new QHBoxLayout(w);
+	layout->setContentsMargins(12, 3, 12, 3);
+	layout->setSpacing(6);
+	QSlider *slider = new QSlider(Qt::Horizontal, w);
+	slider->setRange(0, (int)std::lround(1000 * volumePlace(most)));
+	slider->setPageStep(50);
+	slider->setMinimumWidth(110);
+	const bool db = PluginSettings::decibels();
+	QDoubleSpinBox *spin = new QDoubleSpinBox(w);
+	if (db) {
+		spin->setRange(Least, 20 * std::log10(most));
+		spin->setDecimals(1);
+		spin->setSuffix(" dB");
+		spin->setSpecialValueText(QString::fromUtf8("-\u221E dB"));
+	} else {
+		spin->setRange(0, most * 100);
+		spin->setDecimals(0);
+		spin->setSuffix(" %");
+	}
+	/* Return/Enter in the field: apply the value and close the menu,
+	 * without letting the key reach the list (it would start a rename). */
+	spin->installEventFilter(this);
+	spin->setProperty("sbVolumeSpin", true);
+
+	auto shown = [db](double v) {
+		return db ? (v < 0.001 ? Least : 20 * std::log10(v)) : v * 100;
+	};
+	slider->setValue((int)std::lround(1000 * volumePlace(value)));
+	spin->setValue(shown(value));
+	if (before)
+		layout->addWidget(before);
+	layout->addWidget(slider, 1);
+	layout->addWidget(spin);
+	connect(slider, &QSlider::valueChanged, this, [spin, shown, set](int v) {
+		const double amplitude = volumeAt(v / 1000.0);
+		QSignalBlocker block(spin);
+		spin->setValue(shown(amplitude));
+		set(amplitude);
+	});
+	connect(spin, &QDoubleSpinBox::valueChanged, this, [slider, db, set](double v) {
+		const double amplitude = !db ? v / 100 : v <= Least ? 0.0 : std::pow(10.0, v / 20);
+		QSignalBlocker block(slider);
+		slider->setValue((int)std::lround(1000 * volumePlace(amplitude)));
+		set(amplitude);
+	});
+	return w;
+}
+
+void Mediaboard::addLevelWidget(QMenu *menu, const QString &text, double most, double value,
+				std::function<void(double)> set)
+{
+	QLabel *label = text.isEmpty() ? nullptr : new QLabel(text, menu);
+	QWidgetAction *action = new QWidgetAction(menu);
+	action->setDefaultWidget(volumeRow(menu, label, most, value, set));
+	menu->addAction(action);
+}
+
+/* What a media does when the scene changes: its volume on each scene, and what
+ * stays of it. */
+void Mediaboard::addTransitionMenu(QMenu *parent, const QStringList &uuids)
+{
+	QMenu *menu = parent->addMenu(QTStr("Transition"));
+	QList<MediaObj *> media;
+	QStringList heard;
+	for (const QString &u : uuids) {
+		MediaObj *o = MediaObj::findByUUID(u);
+		if (!o)
+			continue;
+		media << o;
+		if (hasSound(o))
+			heard << u;
+	}
+	menu->setEnabled(!media.isEmpty());
+	if (media.isEmpty())
+		return;
+	MenuGuard::watch(menu);
+	auto each = [](const QStringList &list, const std::function<void(MediaObj *)> &what) {
+		for (const QString &u : list)
+			if (MediaObj *o = MediaObj::findByUUID(u))
+				what(o);
+	};
+
+	if (!heard.isEmpty()) {
+		MediaObj *first = MediaObj::findByUUID(heard.first());
+		QMenu *volumes = menu->addMenu(QTStr("SceneVolumes"));
+		MenuGuard::watch(volumes);
+		struct obs_frontend_source_list scenes = {};
+		obs_frontend_get_scenes(&scenes);
+		for (size_t i = 0; i < scenes.sources.num; i++) {
+			const QString name = QT_UTF8(obs_source_get_name(scenes.sources.array[i]));
+			const bool on = first->getSceneVolumes().contains(name);
+			QCheckBox *box = new QCheckBox(QString(name).replace("&", "&&"));
+			box->setChecked(on);
+			box->setMinimumWidth(150);
+			if (name == sceneNow) { /* on air */
+				QFont bold = box->font();
+				bold.setBold(true);
+				box->setFont(bold);
+			}
+			auto apply = [this, each, heard, name](double v) {
+				each(heard, [&](MediaObj *o) {
+					o->getSceneVolumes()[name] = v;
+					if (name == sceneNow)
+						applyVolume(o);
+				});
+			};
+			/* Half, to begin with. */
+			auto value = std::make_shared<double>(on ? first->getSceneVolumes().value(name) : 0.5);
+			QWidget *row = volumeRow(volumes, box, MostVolume, *value, [value, apply](double v) {
+				*value = v;
+				apply(v);
+			});
+			const QList<QWidget *> controls = {row->findChild<QSlider *>(),
+							   row->findChild<QDoubleSpinBox *>()};
+			for (QWidget *c : controls)
+				c->setEnabled(on);
+			connect(box, &QCheckBox::toggled, this,
+				[this, controls, each, heard, name, value, apply](bool ticked) {
+					for (QWidget *c : controls)
+						c->setEnabled(ticked);
+					if (ticked) {
+						apply(*value);
+						return;
+					}
+					each(heard, [&](MediaObj *o) {
+						o->getSceneVolumes().remove(name);
+						if (name == sceneNow)
+							applyVolume(o);
+					});
+					applyOutput();
+				});
+			QWidgetAction *action = new QWidgetAction(volumes);
+			action->setDefaultWidget(row);
+			volumes->addAction(action);
+		}
+		obs_frontend_source_list_free(&scenes);
+		menu->addSeparator();
+	}
+
+	/* How long */
+	QWidget *line = new QWidget(menu);
+	QHBoxLayout *layout = new QHBoxLayout(line);
+	layout->setContentsMargins(12, 3, 12, 3);
+	layout->addWidget(new QLabel(QTStr("TransitionTime"), line));
+	layout->addStretch(1);
+	QSpinBox *spin = new QSpinBox(line);
+	spin->setRange(-100, 20000);
+	spin->setSingleStep(100);
+	spin->setSuffix(" ms");
+	spin->setSpecialValueText(QTStr("LikeObs"));
+	spin->setValue(media.first()->getSceneFade() < 0 ? -100 : media.first()->getSceneFade());
+	spin->installEventFilter(this);
+	spin->setProperty("sbVolumeSpin", true); /* Return applies and closes */
+	layout->addWidget(spin);
+	connect(spin, &QSpinBox::valueChanged, this,
+		[each, uuids](int v) { each(uuids, [v](MediaObj *o) { o->setSceneFade(v < 0 ? -1 : v); }); });
+	QWidgetAction *action = new QWidgetAction(menu);
+	action->setDefaultWidget(line);
+	menu->addAction(action);
+
+	menu->addSeparator();
+	menu->addAction(QTStr("SceneSwitch"))->setEnabled(false);
+	const QStringList modes = sceneSwitchTexts();
+	addMenuChoice(menu, QStringList{QTStr("LikeTab").arg(modes.value(cfg().sceneSwitch))} + modes,
+		      media.first()->getSceneSwitch() + 1,
+		      [each, uuids](int i) { each(uuids, [i](MediaObj *o) { o->setSceneSwitch(i - 1); }); });
+}
+
+QStringList Mediaboard::sceneSwitchTexts()
+{
+	return {QTStr("SceneSwitch.Keep"), QTStr("SceneSwitch.Sound"), QTStr("SceneSwitch.Picture"),
+		QTStr("SceneSwitch.Leave")};
 }
 
 QSlider *Mediaboard::addPercentWidget(QMenu *menu, const QString &labelText, int max, std::function<int()> get,
@@ -5153,22 +7007,25 @@ QSlider *Mediaboard::addPercentWidget(QMenu *menu, const QString &labelText, int
 
 void Mediaboard::addVolumeWidget(QMenu *menu, MediaObj *obj)
 {
-	QString uuid = obj->getUUID();
-	addPercentWidget(
-		menu, QTStr("SoundVolume"), 200, [obj]() { return (int)std::lround(obj->getVolume() * 100.0f); },
-		[this, uuid](int value) {
-			MediaObj *o = MediaObj::findByUUID(uuid);
-			if (!o)
-				return;
-			o->setVolume((float)value / 100.0f);
-			applyVolume(o);
-		});
+	QString text = QTStr("SoundVolume");
+	if (obj->getSceneVolumes().contains(sceneNow)) /* it has its own there */
+		text += " (" + (sceneNow.size() > 20 ? sceneNow.left(19) + QChar(0x2026) : sceneNow) + ")";
+	addLevelWidget(menu, text, MostVolume, levelFor(obj, sceneNow),
+		       [this, uuid = obj->getUUID()](double v) { setLevel(MediaObj::findByUUID(uuid), v); });
 }
 
 /* The row under the mouse shows its length: read now if it isn't known. */
 void Mediaboard::showLength(QListWidgetItem *item)
 {
+	if (item && isGroupItem(item)) {
+		qlonglong total = groupLength(item, 0);
+		if (item->data(MediaRenameDelegate::LengthRole).toLongLong() != total)
+			item->setData(MediaRenameDelegate::LengthRole, total);
+		return;
+	}
 	MediaObj *obj = item ? MediaObj::findByUUID(item->data(Qt::UserRole).toString()) : nullptr;
+	if (obj && item->data(MediaRenameDelegate::MissingRole).toBool())
+		updateItemTooltip(obj); /* maybe it is back */
 	if (!obj || isImageFile(obj->getPath()))
 		return;
 	QString path = obj->getPath();
@@ -5194,19 +7051,24 @@ bool Mediaboard::hitRowControl(const QPoint &pos, int *row, int *part)
 	QRect visible = ui->list->itemRect(item);
 	bool grid = ui->list->GetGridMode();
 
-	/* Group header: the arrow. */
+	/* Group header: the arrow, then its buttons. */
 	if (isGroupItem(item)) {
-		if (!MediaRenameDelegate::arrowRect(visible).contains(pos))
-			return false;
-		*row = ui->list->row(item);
-		*part = MediaRenameDelegate::PartArrow;
-		return true;
+		if (MediaRenameDelegate::arrowRect(visible).contains(pos)) {
+			*row = ui->list->row(item);
+			*part = MediaRenameDelegate::PartArrow;
+			return true;
+		}
+		if (item->data(MediaRenameDelegate::StillRole).toBool())
+			return false; /* empty */
+		grid = false;         /* the same buttons as a row of the list */
+	} else {
+		visible = ui->list->lineRect(visible); /* under the filmstrip */
 	}
 
 	bool active = item->data(MediaRenameDelegate::ProgressRole).isValid();
 	bool still = item->data(MediaRenameDelegate::StillRole).toBool();
-	auto c = MediaRenameDelegate::layoutControls(visible, grid, ui->list->font(), still,
-						     item->data(MediaRenameDelegate::LengthRole).toLongLong());
+	auto c = MediaRenameDelegate::layoutControls(visible, grid, grid ? ui->list->padFont() : ui->list->font(),
+						     still, item->data(MediaRenameDelegate::LengthRole).toLongLong());
 
 	int p = MediaRenameDelegate::PartNone;
 	if (active) {
@@ -5221,6 +7083,8 @@ bool Mediaboard::hitRowControl(const QPoint &pos, int *row, int *part)
 		p = MediaRenameDelegate::PartPlay;
 	} else if (!still && c.loop.contains(pos)) {
 		p = MediaRenameDelegate::PartLoop;
+	} else if (!still && c.stop.contains(pos)) { /* always, to be sure */
+		p = MediaRenameDelegate::PartStop;
 	}
 	if (p == MediaRenameDelegate::PartNone)
 		return false;
@@ -5241,6 +7105,21 @@ void Mediaboard::rowControlClicked(int row, int part)
 		return;
 	}
 
+	if (isGroupItem(item)) {
+		if (part == MediaRenameDelegate::PartPlay)
+			playGroup(item);
+		else if (part == MediaRenameDelegate::PartStop)
+			stopGroup(item->text());
+		else if (part == MediaRenameDelegate::PartLoop)
+			item->setData(MediaRenameDelegate::LoopRole,
+				      !item->data(MediaRenameDelegate::LoopRole).toBool());
+		else
+			pauseGroup(item->text());
+		updateProgress();
+		ui->list->viewport()->update();
+		return;
+	}
+
 	MediaObj *obj = MediaObj::findByUUID(item->data(Qt::UserRole).toString());
 	if (!obj)
 		return;
@@ -5249,6 +7128,7 @@ void Mediaboard::rowControlClicked(int row, int part)
 		ui->list->setCurrentItem(item);
 		play(obj);
 	} else if (part == MediaRenameDelegate::PartStop) {
+		cues.remove(obj->getUUID());
 		stopSound(obj);
 	} else if (part == MediaRenameDelegate::PartLoop) {
 		setMediaLoop(obj, !obj->loopEnabled());
@@ -5282,48 +7162,27 @@ void Mediaboard::showVolumeOverlay()
 		return;
 
 	MediaObj *obj = MediaObj::findByUUID(item->data(Qt::UserRole).toString());
-	if (!obj)
+	if (!hasSound(obj))
 		return;
 
 	hideVolumeOverlay();
 
 	QWidget *viewport = ui->list->viewport();
 	QRect rect = ui->list->itemRect(item);
-	rect.setLeft(rect.left() +
-		     MediaRenameDelegate::indentFor(ui->list->indexFromItem(item), ui->list->GetGridMode()));
-	rect.setLeft(std::max(0, rect.left()));
+	rect.setLeft(std::max(0, rect.left() + MediaRenameDelegate::indentFor(ui->list->indexFromItem(item),
+									      ui->list->GetGridMode())));
 	rect.setRight(std::min(viewport->width() - 1, rect.right()));
-
-	/* Grid tiles can be narrow: make the bar wide enough to be usable. */
-	int minWidth = std::min(viewport->width() - 4, 150);
-	if (rect.width() < minWidth) {
-		int center = rect.center().x();
-		rect.setLeft(center - minWidth / 2);
-		rect.setWidth(minWidth);
-		if (rect.left() < 2)
-			rect.moveLeft(2);
-		if (rect.right() > viewport->width() - 3)
-			rect.moveRight(viewport->width() - 3);
-	}
-	if (rect.height() > 40) {
-		int center = rect.center().y();
-		rect.setHeight(30);
-		rect.moveTop(center - 15);
-	}
+	rect = rect.adjusted(3, 0, -3, 0);
+	rect.setTop(rect.bottom() - VolumeOverlay::Height + 1);
 
 	overlayUuid = obj->getUUID();
 	volumeOverlay = new VolumeOverlay(viewport);
-	volumeOverlay->setValue((int)std::lround(obj->getVolume() * 100.0f), false);
+	volumeOverlay->value = levelFor(obj, sceneNow);
 	volumeOverlay->setGeometry(rect);
-	volumeOverlay->setToolTip(QTStr("VolumeOverlay.Tip"));
 
 	QString uuid = overlayUuid;
-	volumeOverlay->onChange = [this, uuid](int value) {
-		MediaObj *o = MediaObj::findByUUID(uuid);
-		if (!o)
-			return;
-		o->setVolume((float)value / 100.0f);
-		applyVolume(o);
+	volumeOverlay->onChange = [this, uuid](double value) {
+		setLevel(MediaObj::findByUUID(uuid), value);
 	};
 	volumeOverlay->onInteract = [this]() {
 		overlayHideTimer.start();
@@ -5332,6 +7191,7 @@ void Mediaboard::showVolumeOverlay()
 	volumeOverlay->show();
 	volumeOverlay->raise();
 	volumeOverlay->beginDrag(QCursor::pos().x());
+	volumeOverlay->showTip();
 	volumeDragging = true;
 }
 
@@ -5379,6 +7239,7 @@ QListWidgetItem *Mediaboard::addGroup(const QString &name, bool collapsed)
 {
 	QListWidgetItem *header = new QListWidgetItem(name);
 	header->setData(Qt::UserRole, QString());
+	header->setData(TabRole, currentTab);
 	header->setData(MediaRenameDelegate::GroupRole, true);
 	header->setData(MediaRenameDelegate::CollapsedRole, collapsed);
 	ui->list->addItem(header);
@@ -5396,8 +7257,9 @@ void Mediaboard::applyGroupVisibility()
 	for (int i = 0; i < ui->list->count(); i++) {
 		QListWidgetItem *item = ui->list->item(i);
 		ui->list->setRowHidden(
-			i, !isGroupItem(item) &&
-				   collapsed.contains(item->data(MediaRenameDelegate::MemberRole).toString()));
+			i, item->data(TabRole).toString() != currentTab ||
+				   (!isGroupItem(item) &&
+				    collapsed.contains(item->data(MediaRenameDelegate::MemberRole).toString())));
 	}
 	ui->list->layoutGrid();
 	ui->list->viewport()->update();
@@ -5405,6 +7267,414 @@ void Mediaboard::applyGroupVisibility()
 
 /* Each group header is followed by its media; media without group stay
  * where they are (above, between or below the groups). */
+/* ---------- Tabs ---------- */
+
+void Mediaboard::saveTabs(obs_data_t *data, bool forUndo)
+{
+	OBSDataArrayAutoRelease list = obs_data_array_create();
+	for (const BoardTabs::Tab &tab : tabs) {
+		OBSDataAutoRelease t = obs_data_create();
+		obs_data_set_string(t, "id", QT_TO_UTF8(tab.id));
+		obs_data_set_string(t, "name", QT_TO_UTF8(tab.name));
+		if (tab.color.isValid())
+			obs_data_set_string(t, "color", QT_TO_UTF8(tab.color.name()));
+		writeTab(t, tabSettings[tab.id], forUndo);
+		if (!forUndo) {
+			OBSDataAutoRelease mixer = saveStrip(tab.id);
+			if (mixer)
+				obs_data_set_obj(t, "mixer", mixer);
+		}
+		obs_data_array_push_back(list, t);
+	}
+	obs_data_set_array(data, "tabs", list);
+}
+
+/* There is always one tab at least. */
+void Mediaboard::loadTabs(obs_data_t *data, const TabSettings &whole)
+{
+	tabs.clear();
+	OBSDataArrayAutoRelease list = data ? obs_data_get_array(data, "tabs") : nullptr;
+	QSet<QString> ids;
+	for (size_t i = 0; i < obs_data_array_count(list); i++) {
+		OBSDataAutoRelease t = obs_data_array_item(list, i);
+		QString id = QT_UTF8(obs_data_get_string(t, "id"));
+		if (id.isEmpty() || ids.contains(id))
+			continue;
+		ids.insert(id);
+		TabSettings settings = tabSettings.value(id, whole);
+		readTab(t, settings);
+		tabSettings[id] = settings;
+		QString color = QT_UTF8(obs_data_get_string(t, "color"));
+		tabs.append({id, QT_UTF8(obs_data_get_string(t, "name")), color.isEmpty() ? QColor() : QColor(color)});
+	}
+	if (tabs.isEmpty()) {
+		tabs.append({"1", QTStr("Tab").arg(1), QColor()});
+		tabSettings["1"] = whole;
+	}
+	currentTab = data ? QT_UTF8(obs_data_get_string(data, "current_tab")) : QString();
+	if (!ids.contains(currentTab))
+		currentTab = tabs.first().id;
+	lastTabFront = data && obs_data_get_bool(data, "last_tab_front");
+	updateTabs();
+}
+
+void Mediaboard::updateTabs()
+{
+	tabBar->setTabs(tabs, currentTab);
+	tabView->fit();
+	updateTitle();
+	syncStrips();
+	updateTabMarks();
+}
+
+/* What plays (not what is paused), what is heard, what is muted */
+void Mediaboard::updateTabMarks()
+{
+	QSet<QString> playing, sounding, monitored, muted;
+	for (int i = 0; i < ui->list->count(); i++) {
+		QListWidgetItem *item = ui->list->item(i);
+		if (!item->data(MediaRenameDelegate::ProgressRole).isValid() ||
+		    item->data(MediaRenameDelegate::PausedRole).toBool())
+			continue;
+		playing.insert(item->data(TabRole).toString());
+	}
+	for (auto &st : strips) {
+		if (st.second->heard())
+			sounding.insert(st.first);
+		if (tabSettings[st.first].listen)
+			monitored.insert(st.first);
+		if (st.second->source && obs_source_muted(st.second->source))
+			muted.insert(st.first);
+	}
+	tabBar->setMarks(playing, sounding, monitored, muted);
+}
+
+QString Mediaboard::title()
+{
+	return tabs.size() > 1 ? boardName + " - " + tabName() : boardName;
+}
+
+/* The menu of the docks keeps the name of the board. */
+void Mediaboard::updateTitle()
+{
+	QDockWidget *dock = qobject_cast<QDockWidget *>(parentWidget());
+	if (!dock || boardName.isEmpty())
+		return;
+	dock->setWindowTitle(title());
+	dock->toggleViewAction()->setText(QString(boardName).replace("&", "&&"));
+}
+
+QString Mediaboard::appendTab()
+{
+	BPtr<char> uuid = os_generate_uuid();
+	QString id = QString(uuid.Get()).left(8);
+	tabs.append({id, nextTabName(), QColor()});
+	tabSettings[id] = newTabSettings();
+	return id;
+}
+
+QString Mediaboard::nextTabName()
+{
+	auto used = [this](const QString &name) {
+		return std::any_of(tabs.begin(), tabs.end(), [&](const auto &t) { return t.name == name; });
+	};
+	int n = (int)tabs.size() + 1;
+	while (used(QTStr("Tab").arg(n)))
+		n++;
+	return QTStr("Tab").arg(n);
+}
+
+void Mediaboard::addTab()
+{
+	showTab(appendTab());
+}
+
+void Mediaboard::selectFirst()
+{
+	for (int i = 0; i < ui->list->count(); i++) {
+		if (!ui->list->isRowHidden(i)) {
+			ui->list->setCurrentRow(i, QItemSelectionModel::ClearAndSelect);
+			return;
+		}
+	}
+	ui->list->setProperty("clearing", true); /* see SceneTree::selectionChanged */
+	ui->list->setCurrentItem(nullptr);
+	ui->list->clearSelection();
+	ui->list->setProperty("clearing", false);
+}
+
+void Mediaboard::showTab(const QString &id)
+{
+	hideVolumeOverlay();
+	bool changed = id != currentTab;
+	currentTab = id;
+	updateTabs();
+	QTimer::singleShot(0, tabView, [this]() { tabView->showCurrent(); });
+	applyLook();
+	applyGroupVisibility();
+	if (changed) {
+		selectFirst();
+		ui->list->scrollToTop();
+	}
+	applyTabs();
+	updateProgress();
+}
+
+/* The media lose their group, unless it moves with them. */
+void Mediaboard::moveToTab(const QList<QListWidgetItem *> &items, const QString &id)
+{
+	for (QListWidgetItem *it : items) {
+		if (it->data(TabRole).toString() == id)
+			continue;
+		it->setData(TabRole, id);
+		if (!isGroupItem(it) && !items.contains(groupOf(it)))
+			it->setData(MediaRenameDelegate::MemberRole, QString());
+	}
+	normalizeGroups();
+	updateTabs();
+	selectFirst();
+	applyTabs();
+}
+
+void Mediaboard::removeTab(int index)
+{
+	if (tabs.size() < 2 || index < 0 || index >= tabs.size())
+		return;
+	QString id = tabs[index].id, next = tabs[index > 0 ? index - 1 : 1].id;
+	QList<QListWidgetItem *> media, headers;
+	for (int i = 0; i < ui->list->count(); i++) {
+		QListWidgetItem *it = ui->list->item(i);
+		if (it->data(TabRole).toString() == id)
+			(isGroupItem(it) ? headers : media) << it;
+	}
+	if (!media.isEmpty()) {
+		QMessageBox box(QMessageBox::Question, QTStr("DeleteTab"),
+				QTStr("DeleteTab.Text").arg(tabs[index].name).arg(media.size()), QMessageBox::Cancel,
+				this);
+		QPushButton *keep = box.addButton(QTStr("DeleteTab.Move").arg(tabs[index > 0 ? index - 1 : 1].name),
+						  QMessageBox::ActionRole);
+		QPushButton *erase = box.addButton(QTStr("DeleteTab.Media"), QMessageBox::DestructiveRole);
+		box.setDefaultButton(keep);
+		translateButtons(box);
+		box.exec();
+		if (box.clickedButton() == erase) {
+			for (QListWidgetItem *it : media) {
+				QString uuid = it->data(Qt::UserRole).toString();
+				if (obs_source_t *src = sourceForUuid(uuid))
+					hardStop(src);
+				MediaObj *o = MediaObj::findByUUID(uuid);
+				delete ui->list->takeItem(ui->list->row(it));
+				if (o)
+					o->deleteLater();
+			}
+			for (QListWidgetItem *it : headers)
+				delete ui->list->takeItem(ui->list->row(it));
+			headers.clear();
+		} else if (box.clickedButton() != keep) {
+			return;
+		}
+	}
+	for (int i = 0; i < ui->list->count(); i++)
+		if (ui->list->item(i)->data(TabRole).toString() == id)
+			ui->list->item(i)->setData(TabRole, next);
+	tabs.removeAt(index);
+	normalizeGroups();
+	showTab(currentTab == id ? next : currentTab);
+	updateActions();
+}
+
+/* With its media, their groups and all their settings, hotkeys and MIDI
+ * included. A media that plays is stopped: each board has its own output. */
+void Mediaboard::moveTabToBoard(const QString &id, Mediaboard *target, bool inPlace)
+{
+	int index = 0;
+	while (index < tabs.size() && tabs[index].id != id)
+		index++;
+	if (index >= tabs.size() || !target || target == this || target->deleted)
+		return;
+
+	storePositions();
+	target->storePositions();
+	QByteArray before = boardState(false), targetBefore = target->boardState(false);
+	OBSDataAutoRelease state = obs_data_create_from_json(before.constData());
+	OBSDataAutoRelease targetState = obs_data_create_from_json(targetBefore.constData());
+
+	/* The tab */
+	BPtr<char> uuid = os_generate_uuid();
+	QString newId = QString(uuid.Get()).left(8);
+	OBSDataArrayAutoRelease from = obs_data_get_array(state, "tabs");
+	OBSDataArrayAutoRelease to = obs_data_get_array(targetState, "tabs");
+	{
+		OBSDataAutoRelease tab = obs_data_array_item(from, index);
+		OBSDataAutoRelease copy = obs_data_create();
+		obs_data_apply(copy, tab);
+		obs_data_set_string(copy, "id", QT_TO_UTF8(newId));
+		if (inPlace) /* of the empty tab of a new board */
+			while (obs_data_array_count(to))
+				obs_data_array_erase(to, 0);
+		obs_data_array_push_back(to, copy);
+		obs_data_array_erase(from, index);
+	}
+
+	/* What is in it; names are used once per board. */
+	OBSDataArrayAutoRelease rows = obs_data_get_array(state, "rows");
+	OBSDataArrayAutoRelease targetRows = obs_data_get_array(targetState, "rows");
+	OBSDataArrayAutoRelease stay = obs_data_array_create();
+	QSet<QString> mediaNames, groupNames;
+	for (size_t i = 0; i < obs_data_array_count(targetRows); i++) {
+		OBSDataAutoRelease row = obs_data_array_item(targetRows, i);
+		bool header = obs_data_has_user_value(row, "header");
+		(header ? groupNames : mediaNames).insert(QT_UTF8(obs_data_get_string(row, header ? "header" : "name")));
+	}
+	auto unique = [](QSet<QString> &names, const QString &name) {
+		QString out = name;
+		for (int n = 2; names.contains(out); n++)
+			out = name + " " + QString::number(n);
+		names.insert(out);
+		return out;
+	};
+	QHash<QString, QString> groups;
+	for (size_t i = 0; i < obs_data_array_count(rows); i++) {
+		OBSDataAutoRelease row = obs_data_array_item(rows, i);
+		if (QT_UTF8(obs_data_get_string(row, "tab")) != id) {
+			obs_data_array_push_back(stay, row);
+			continue;
+		}
+		obs_data_set_string(row, "tab", QT_TO_UTF8(newId));
+		if (obs_data_has_user_value(row, "header")) {
+			QString name = QT_UTF8(obs_data_get_string(row, "header"));
+			groups.insert(name, unique(groupNames, name));
+			obs_data_set_string(row, "header", QT_TO_UTF8(groups.value(name)));
+		} else {
+			QString name = QT_UTF8(obs_data_get_string(row, "name"));
+			obs_data_set_string(row, "name", QT_TO_UTF8(unique(mediaNames, name)));
+			/* The header comes before its media. */
+			QString group = QT_UTF8(obs_data_get_string(row, "group"));
+			obs_data_set_string(row, "group", QT_TO_UTF8(groups.value(group)));
+		}
+		obs_data_array_push_back(targetRows, row);
+	}
+	obs_data_set_array(state, "rows", stay);
+
+	if (currentTab == id && tabs.size() > 1)
+		currentTab = tabs[index > 0 ? index - 1 : 1].id;
+	target->tabSettings[newId] = tabSettings[id];
+	{
+		OBSDataAutoRelease mixer = saveStrip(id);
+		if (mixer) {
+			obs_data_erase(mixer, "uuid");
+			obs_data_erase(mixer, "name");
+			target->tabSettings[newId].mixer = mixer.Get();
+		}
+	}
+	/* The media keep their ids: first out of here, then into the other. */
+	restoreState(obs_data_get_json(state));
+	target->restoreState(obs_data_get_json(targetState));
+	target->showTab(newId);
+	showTab(currentTab);
+
+	/* Nothing is left in a board that was made for this tab: it goes away. */
+	const bool emptied = tabs.size() == 1 && from && !obs_data_array_count(from) && !boardId.isEmpty();
+	/* leaves: nothing stays in the first one, which goes away too. */
+	auto pair = [](const QByteArray &first, const QString &firstName, bool leaves, const QByteArray &second,
+		       const QString &secondName) {
+		OBSDataAutoRelease both = obs_data_create();
+		OBSDataArrayAutoRelease list = obs_data_array_create();
+		OBSDataAutoRelease one = obs_data_create_from_json(first.constData());
+		obs_data_set_string(one, "board_name", QT_TO_UTF8(firstName));
+		obs_data_set_bool(one, "board_leaves", leaves);
+		obs_data_array_push_back(list, one);
+		OBSDataAutoRelease two = obs_data_create_from_json(second.constData());
+		obs_data_set_string(two, "board_name", QT_TO_UTF8(secondName));
+		obs_data_array_push_back(list, two);
+		obs_data_set_array(both, "boards", list);
+		return QByteArray(obs_data_get_json(both));
+	};
+	QByteArray undo = pair(targetBefore, target->boardName, inPlace, before, boardName);
+	QByteArray redo = pair(undoState, boardName, emptied, target->undoState, target->boardName);
+	obs_frontend_add_undo_redo_action(QT_TO_UTF8(QTStr("UndoChange").arg(boardName)), undoCallback, undoCallback,
+					  undo.constData(), redo.constData(), false);
+	if (emptied)
+		QTimer::singleShot(0, this, [this]() { destroyBoard(); });
+}
+
+/* The board that a dragged tab comes from, if it can be dropped here. */
+Mediaboard *Mediaboard::boardOfDraggedTab(QDropEvent *event)
+{
+	if (!event->mimeData()->hasFormat(BoardTabs::mimeType()))
+		return nullptr;
+	for (Mediaboard *b : boards)
+		if (!b->deleted && event->source() == b->tabBar)
+			return b;
+	return nullptr;
+}
+
+void Mediaboard::showTabMenu(int index, const QPoint &pos)
+{
+	QMenu menu(this);
+	menu.addAction(MainStr("Rename"), this, [this, index]() { tabBar->rename(index); });
+
+	QMenu *colors = menu.addMenu(QTStr("TabColor"));
+	QString id = tabs[index].id;
+	auto setColor = [this, id](const QColor &color) {
+		for (BoardTabs::Tab &tab : tabs)
+			if (tab.id == id)
+				tab.color = color;
+		updateTabs();
+	};
+	/* A line of colors, one click each. */
+	QWidget *row = new QWidget(colors);
+	QGridLayout *grid = new QGridLayout(row);
+	grid->setContentsMargins(10, 6, 10, 6);
+	grid->setSpacing(6);
+	const char *names[] = {"#c0392b", "#d35400", "#c9a227", "#2e8b57", "#1f8a9e",
+			       "#2f6fd0", "#7d4bc0", "#c2478f", "#7a5a44", "#6b7280"};
+	for (int i = 0; i < 10; i++) {
+		QColor color(names[i]);
+		ColorSquare *button = new ColorSquare(color, tabs[index].color == color, row);
+		connect(button, &QAbstractButton::clicked, &menu, [setColor, color, &menu]() {
+			setColor(color);
+			menu.close();
+		});
+		grid->addWidget(button, i / 5, i % 5);
+	}
+	QWidgetAction *action = new QWidgetAction(colors);
+	action->setDefaultWidget(row);
+	colors->addAction(action);
+	colors->addAction(QTStr("OtherColor") + "...", this, [this, setColor, index]() {
+		QColor color = QColorDialog::getColor(tabs.value(index).color, this, QTStr("TabColor"));
+		if (color.isValid())
+			setColor(color);
+	});
+	colors->addAction(QTStr("NoColor"), this, [setColor]() {
+		      setColor(QColor());
+	      })->setEnabled(tabs[index].color.isValid());
+
+	menu.addSeparator();
+	menu.addAction(QTStr("NewTab"), this, &Mediaboard::addTab);
+	if (tabBar->canLeave()) {
+		QMenu *others = menu.addMenu(QTStr("MoveToBoard"));
+		if (tabs.size() > 1) {
+			others->addAction(
+				QTStr("NewBoard.Title"), this, [this, id]() { splitTab(id, this, Side::None); },
+				Qt::QueuedConnection);
+			others->addSeparator();
+		}
+		for (Mediaboard *b : boards) {
+			if (b == this || b->deleted)
+				continue;
+			QPointer<Mediaboard> target = b;
+			others->addAction(QString(b->boardName).replace("&", "&&"), this,
+					  [this, id, target]() { moveTabToBoard(id, target); });
+		}
+	}
+	menu.addAction(QTStr("DeleteTab") + (tabBar->count() > 1 ? "..." : ""), this, [this, index]() {
+		    removeTab(index);
+	    })->setEnabled(tabs.size() > 1);
+	MenuGuard::watch(&menu);
+	menu.exec(pos);
+}
+
 void Mediaboard::normalizeGroups()
 {
 	QList<QListWidgetItem *> items;
@@ -5427,6 +7697,22 @@ void Mediaboard::normalizeGroups()
 			order << it;
 		}
 	}
+	/* The tabs follow each other; a media is in the tab of its group. */
+	QHash<QString, int> places;
+	for (int i = 0; i < tabs.size(); i++)
+		places.insert(tabs[i].id, i);
+	QString groupTab;
+	for (QListWidgetItem *it : order) {
+		if (!places.contains(it->data(TabRole).toString()))
+			it->setData(TabRole, tabs.first().id);
+		if (isGroupItem(it))
+			groupTab = it->data(TabRole).toString();
+		else if (!it->data(MediaRenameDelegate::MemberRole).toString().isEmpty())
+			it->setData(TabRole, groupTab);
+	}
+	std::stable_sort(order.begin(), order.end(), [&](QListWidgetItem *a, QListWidgetItem *b) {
+		return places.value(a->data(TabRole).toString()) < places.value(b->data(TabRole).toString());
+	});
 	if (order != items) {
 		QListWidgetItem *cur = ui->list->currentItem();
 		QList<QListWidgetItem *> selected = ui->list->selectedItems();
@@ -5525,29 +7811,25 @@ void Mediaboard::moveToGroup(QListWidgetItem *item, QListWidgetItem *header)
 
 void Mediaboard::newGroupInteractive()
 {
-	bool ok = false;
-	QString name = QInputDialog::getText(this, QTStr("NewGroup"), QTStr("NewGroup.Text"), QLineEdit::Normal,
-					     uniqueGroupName(QTStr("Group")), &ok)
-			       .trimmed();
-	if (!ok || name.isEmpty())
+	const QString name = askName(this, QTStr("NewGroup"), QTStr("NewGroup.Text"), uniqueGroupName(QTStr("Group")));
+	if (name.isEmpty())
 		return;
 	QListWidgetItem *header = addGroup(uniqueGroupName(name));
+	normalizeGroups();
 	ui->list->scrollToItem(header);
-	applyGroupVisibility();
 }
 
 void Mediaboard::renameGroupInteractive(QListWidgetItem *header)
 {
 	if (!isGroupItem(header))
 		return;
-	bool ok = false;
-	QString name = QInputDialog::getText(this, QTStr("RenameGroup"), QTStr("NewGroup.Text"), QLineEdit::Normal,
-					     header->text(), &ok)
-			       .trimmed();
-	if (!ok || name.isEmpty() || name == header->text())
+	const QString name = askName(this, QTStr("RenameGroup"), QTStr("NewGroup.Text"), header->text());
+	if (name.isEmpty() || name == header->text())
 		return;
 	QString old = header->text();
 	header->setText(uniqueGroupName(name));
+	if (groupRuns.contains(old))
+		groupRuns.insert(header->text(), groupRuns.take(old));
 	for (int i = 0; i < ui->list->count(); i++) {
 		QListWidgetItem *it = ui->list->item(i);
 		if (!isGroupItem(it) && it->data(MediaRenameDelegate::MemberRole).toString() == old)
@@ -5569,11 +7851,30 @@ void Mediaboard::removeGroup(QListWidgetItem *header)
 	normalizeGroups();
 }
 
+void Mediaboard::addMoveToTabMenu(QMenu *menu, const QList<QListWidgetItem *> &items)
+{
+	if (items.isEmpty())
+		return;
+	QMenu *sub = menu->addMenu(QTStr("MoveToTab"));
+	for (const BoardTabs::Tab &tab : tabs) {
+		QString id = tab.id;
+		QAction *a = sub->addAction(QString(tab.name).replace("&", "&&"), this,
+					    [this, items, id]() { moveToTab(items, id); });
+		a->setEnabled(id != currentTab);
+	}
+	sub->addSeparator();
+	sub->addAction(QTStr("NewTab"), this, [this, items]() {
+		QString id = appendTab();
+		moveToTab(items, id);
+		showTab(id);
+	});
+}
+
 void Mediaboard::addMoveToGroupMenu(QMenu *menu, const QList<QListWidgetItem *> &items)
 {
 	std::vector<QListWidgetItem *> headers;
 	for (int i = 0; i < ui->list->count(); i++) {
-		if (isGroupItem(ui->list->item(i)))
+		if (isGroupItem(ui->list->item(i)) && ui->list->item(i)->data(TabRole).toString() == currentTab)
 			headers.push_back(ui->list->item(i));
 	}
 	if (headers.empty() || items.isEmpty())
@@ -5643,13 +7944,13 @@ QMenu *Mediaboard::addFadesMenu(QMenu *parentMenu, const QStringList &uuids_, co
 	menu->setToolTipsVisible(true);
 	auto own = std::make_shared<QList<QAction *>>();
 
-	if (!allowOverlap) {
+	if (!cfg().allowOverlap) {
 		QWidget *w = new QWidget(menu);
 		QHBoxLayout *layout = new QHBoxLayout(w);
 		layout->setContentsMargins(12, 3, 12, 3);
 		QCheckBox *check = new QCheckBox(QTStr("AutoCrossfade"), w);
 		check->setToolTip(QTStr("AutoCrossfade.Tip"));
-		check->setChecked(autoCrossfade);
+		check->setChecked(cfg().autoCrossfade);
 		layout->addWidget(check);
 		QWidgetAction *checkAction = new QWidgetAction(menu);
 		checkAction->setDefaultWidget(w);
@@ -5660,14 +7961,15 @@ QMenu *Mediaboard::addFadesMenu(QMenu *parentMenu, const QStringList &uuids_, co
 		grid->setContentsMargins(12, 3, 12, 3);
 		grid->setHorizontalSpacing(6);
 		grid->setColumnStretch(1, 1);
-		addMsRow(d, grid, 0, QTStr("CrossfadeDuration"), crossfadeMs, this, [this](int v) { crossfadeMs = v; });
+		addMsRow(d, grid, 0, QTStr("CrossfadeDuration"), cfg().crossfadeMs, this,
+			 [this](int v) { cfg().crossfadeMs = v; });
 		QWidgetAction *duration = new QWidgetAction(menu);
 		duration->setDefaultWidget(d);
 		menu->addAction(duration);
-		duration->setVisible(autoCrossfade);
+		duration->setVisible(cfg().autoCrossfade);
 
 		connect(check, &QCheckBox::toggled, menu, [this, own, duration](bool on) {
-			autoCrossfade = on;
+			cfg().autoCrossfade = on;
 			duration->setVisible(on);
 			for (QAction *a : *own)
 				a->setVisible(!on);
@@ -5680,10 +7982,10 @@ QMenu *Mediaboard::addFadesMenu(QMenu *parentMenu, const QStringList &uuids_, co
 	 * others keep their own fades. */
 	QStringList uuids = uuids_;
 	if (boardDefault) {
-		for (const QString &u : allMediaUuids()) {
+		for (const QString &u : tabUuids()) {
 			MediaObj *o = MediaObj::findByUUID(u);
 			if (o && ((o->getFadeIn() == 0 && o->getFadeOut() == 0) ||
-				  (o->getFadeIn() == fadeInMs && o->getFadeOut() == fadeOutMs)))
+				  (o->getFadeIn() == cfg().fadeInMs && o->getFadeOut() == cfg().fadeOutMs)))
 				uuids << u;
 		}
 	}
@@ -5691,10 +7993,10 @@ QMenu *Mediaboard::addFadesMenu(QMenu *parentMenu, const QStringList &uuids_, co
 	heading->setEnabled(false);
 	*own << heading;
 	if (boardDefault) {
-		*own << addFadeWidget(menu, uuids, fadeInMs, fadeOutMs,
-				      [this](bool in, int v) { (in ? fadeInMs : fadeOutMs) = v; });
+		*own << addFadeWidget(menu, uuids, cfg().fadeInMs, cfg().fadeOutMs,
+				      [this](bool in, int v) { (in ? cfg().fadeInMs : cfg().fadeOutMs) = v; });
 		int withFade = 0;
-		for (const QString &u : allMediaUuids())
+		for (const QString &u : tabUuids())
 			if (MediaObj *o = MediaObj::findByUUID(u))
 				withFade += (o->getFadeIn() > 0 || o->getFadeOut() > 0);
 		*own << menu->addSeparator();
@@ -5702,20 +8004,19 @@ QMenu *Mediaboard::addFadesMenu(QMenu *parentMenu, const QStringList &uuids_, co
 		info->setEnabled(false);
 		*own << info;
 		*own << menu->addAction(QTStr("ResetAllFades"), this, [this]() {
-			if (QMessageBox::question(this, QTStr("ResetAllFades"), QTStr("ConfirmResetFades")) !=
-			    QMessageBox::Yes)
+			if (!confirmed(this, QTStr("ResetAllFades"), QTStr("ConfirmResetFades")))
 				return;
-			for (const QString &u : allMediaUuids())
+			for (const QString &u : tabUuids())
 				if (MediaObj *o = MediaObj::findByUUID(u))
 					o->setFades(0, 0);
-			fadeInMs = fadeOutMs = 0;
+			cfg().fadeInMs = cfg().fadeOutMs = 0;
 		});
 	} else {
 		MediaObj *first = uuids.isEmpty() ? nullptr : MediaObj::findByUUID(uuids.first());
 		*own << addFadeWidget(menu, uuids, first ? first->getFadeIn() : 0, first ? first->getFadeOut() : 0);
 	}
 
-	bool showOwn = allowOverlap || !autoCrossfade;
+	bool showOwn = cfg().allowOverlap || !cfg().autoCrossfade;
 	for (QAction *a : *own)
 		a->setVisible(showOwn);
 	return menu;
@@ -5751,8 +8052,8 @@ QAction *Mediaboard::addFadeWidget(QMenu *menu, const QStringList &uuids, int in
 	/* Linked: moving one moves the other. */
 	QCheckBox *link = new QCheckBox(QTStr("LinkFades"), w);
 	link->setToolTip(QTStr("LinkFades.Tip"));
-	link->setChecked(linkFades);
-	connect(link, &QCheckBox::toggled, this, [this](bool on) { linkFades = on; });
+	link->setChecked(cfg().linkFades);
+	connect(link, &QCheckBox::toggled, this, [this](bool on) { cfg().linkFades = on; });
 	connect(spinIn, &QSpinBox::valueChanged, spinOut, [link, spinOut](int v) {
 		if (link->isChecked())
 			spinOut->setValue(v);
@@ -5943,8 +8244,19 @@ bool Mediaboard::eventFilter(QObject *obj, QEvent *event)
 	if (obj == ui->list->viewport()) {
 		switch (event->type()) {
 		case QEvent::ToolTip:
-			if (ui->list->GetGridMode())
-				return true; /* it would cover the buttons of the tile */
+			if (ui->list->previewShown())
+				return true;
+			if (ui->list->GetGridMode()) {
+				/* The whole name, under the pad: not on its buttons. */
+				QListWidgetItem *item = ui->list->itemUnder(static_cast<QHelpEvent *>(event)->pos());
+				if (item && !isGroupItem(item)) {
+					QRect pad = ui->list->itemRect(item);
+					QWidget *view = ui->list->viewport();
+					QToolTip::showText(view->mapToGlobal(pad.bottomLeft() - QPoint(0, 12)),
+							   item->text(), view, pad);
+				}
+				return true;
+			}
 			break;
 		case QEvent::MouseButtonPress:
 		case QEvent::MouseButtonDblClick: {
@@ -5964,6 +8276,22 @@ bool Mediaboard::eventFilter(QObject *obj, QEvent *event)
 			}
 			pressedEmpty = false;
 
+			/* The volume line of a waveform; a double click: 0 dB. */
+			int onRow = -1, button = 0;
+			const bool onButton = hitRowControl(e->position().toPoint(), &onRow, &button);
+			if (MediaObj *line = e->button() == Qt::LeftButton && !onButton
+						     ? lineUnder(e->position().toPoint())
+						     : nullptr) {
+				longPressTimer.stop();
+				lineUuid = line->getUUID();
+				lineY = (int)e->globalPosition().y();
+				if (event->type() == QEvent::MouseButtonDblClick)
+					setLevel(line, 1.0);
+				linePlace = volumePlace(levelFor(line, sceneNow));
+				showVolumeTip(levelFor(line, sceneNow), ui->list->viewport());
+				return true;
+			}
+
 			/* Pause / resume / stop button on a playing row. */
 			int row = -1, part = 0;
 			if (e->button() == Qt::LeftButton && hitRowControl(e->position().toPoint(), &row, &part)) {
@@ -5978,13 +8306,35 @@ bool Mediaboard::eventFilter(QObject *obj, QEvent *event)
 			}
 			if (e->button() == Qt::LeftButton) {
 				pressPos = e->position().toPoint();
-				if (ui->list->itemUnder(pressPos))
+				QListWidgetItem *under = ui->list->itemUnder(pressPos);
+				/* On a filmstrip, the volume has its line. */
+				if (under && !filmRect(under).contains(pressPos))
 					longPressTimer.start();
 			}
 			break;
 		}
 		case QEvent::MouseMove: {
 			QMouseEvent *e = static_cast<QMouseEvent *>(event);
+			if (!lineUuid.isEmpty()) {
+				MediaObj *line = MediaObj::findByUUID(lineUuid);
+				const double moved = lineY - e->globalPosition().y();
+				/* As fine in a low filmstrip as in a high one. */
+				const double most = std::max(100, line ? waveRect(findItem(line)).height() : 0);
+				const double level = volumeAt(linePlace + moved / most);
+				setLevel(line, level);
+				showVolumeTip(level, ui->list->viewport());
+				return true;
+			}
+			int onRow = -1, button = 0;
+			const bool onLine = !e->buttons() && lineUnder(e->position().toPoint()) &&
+					    !hitRowControl(e->position().toPoint(), &onRow, &button);
+			if (onLine != lineCursor) {
+				lineCursor = onLine;
+				if (onLine)
+					ui->list->viewport()->setCursor(Qt::SizeVerCursor);
+				else
+					ui->list->viewport()->unsetCursor();
+			}
 			int row = -1, part = 0;
 			hitRowControl(e->position().toPoint(), &row, &part);
 			showLength(ui->list->itemUnder(e->position().toPoint()));
@@ -6007,6 +8357,11 @@ bool Mediaboard::eventFilter(QObject *obj, QEvent *event)
 		}
 		case QEvent::MouseButtonRelease:
 			longPressTimer.stop();
+			if (!lineUuid.isEmpty()) {
+				lineUuid.clear();
+				QToolTip::hideText();
+				return true;
+			}
 			if (swallowRelease) {
 				swallowRelease = false;
 				return true;
@@ -6032,7 +8387,7 @@ bool Mediaboard::eventFilter(QObject *obj, QEvent *event)
 	if (event->type() == QEvent::KeyPress && obj->property("sbVolumeSpin").toBool()) {
 		QKeyEvent *key = static_cast<QKeyEvent *>(event);
 		if (key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter) {
-			QSpinBox *spin = static_cast<QSpinBox *>(obj);
+			QAbstractSpinBox *spin = static_cast<QAbstractSpinBox *>(obj);
 			spin->interpretText();
 			for (QWidget *w = spin->parentWidget(); w; w = w->parentWidget()) {
 				if (QMenu *menu = qobject_cast<QMenu *>(w)) {
@@ -6049,14 +8404,12 @@ bool Mediaboard::eventFilter(QObject *obj, QEvent *event)
 		}
 	}
 
-	if (obj == stopAllButton) {
-		if (event->type() == QEvent::Enter) {
-			hoverStopAll = true;
-			updateProgress();
-		} else if (event->type() == QEvent::Leave) {
-			hoverStopAll = false;
-			updateProgress();
-		}
+	if (obj == counter) {
+		if (event->type() == QEvent::Enter || event->type() == QEvent::Leave)
+			QTimer::singleShot(0, this, &Mediaboard::updateTransport);
+		else if (event->type() == QEvent::MouseButtonRelease &&
+			 static_cast<QMouseEvent *>(event)->button() == Qt::LeftButton && counter->underMouse())
+			QTimer::singleShot(0, this, &Mediaboard::stopAll);
 	}
 
 	return QWidget::eventFilter(obj, event);
@@ -6104,11 +8457,7 @@ void Mediaboard::on_actionRemove_triggered()
 
 	QString name = obj->getName();
 
-	QMessageBox::StandardButton reply = QMessageBox::question(this, MainStr("ConfirmRemove.Title"),
-								  MainStr("ConfirmRemove.Text").arg(name),
-								  QMessageBox::Yes | QMessageBox::No);
-
-	if (reply == QMessageBox::No)
+	if (!confirmed(this, MainStr("ConfirmRemove.Title"), MainStr("ConfirmRemove.Text").arg(name)))
 		return;
 
 	QListWidgetItem *item = findItem(obj);
@@ -6134,6 +8483,9 @@ void Mediaboard::on_actionDuplicate_triggered()
 		copy->setVolume(obj->getVolume());
 		copy->setFades(obj->getFadeIn(), obj->getFadeOut());
 		copy->setTrim(obj->getTrimStart(), obj->getTrimEnd());
+		copy->getSceneVolumes() = obj->getSceneVolumes();
+		copy->setSceneSwitch(obj->getSceneSwitch());
+		copy->setSceneFade(obj->getSceneFade());
 		updateItemTooltip(copy);
 	}
 }
@@ -6163,8 +8515,12 @@ void Mediaboard::fillMediaMenu(QMenu *menu, QListWidgetItem *item)
 		return;
 	menu->addAction(renameMedia);
 	menu->addAction(ui->actionEdit);
+	menu->addAction(QTStr("Trim") + "...", this, [this, obj]() {
+		    openTrimDialog(obj);
+	    })->setEnabled(!isImageFile(obj->getPath()));
 	menu->addAction(ui->actionDuplicate);
 	addMoveToGroupMenu(menu, {item});
+	addMoveToTabMenu(menu, {item});
 	QString path = obj->getPath();
 	menu->addAction(QTStr("OpenLocation"), this, [path]() {
 		    showInFolder(path);
@@ -6204,11 +8560,18 @@ void Mediaboard::on_list_customContextMenuRequested(const QPoint &pos)
 		popup.addAction(QTStr("DeleteGroup"), this, [this, item]() { removeGroup(item); });
 		popup.addAction(QTStr("DeleteGroupAndMedia") + "...", this,
 				[this, item]() { removeGroupWithMedia(item); });
+		popup.addSeparator();
+		addMenuBox(&popup, QTStr("Loop"), item->data(MediaRenameDelegate::LoopRole).toBool(),
+			   [item](bool on) { item->setData(MediaRenameDelegate::LoopRole, on); });
+		addImageTime(&popup, item);
+		popup.addSeparator();
 		addSortMenu(&popup, item);
 		addFolderMenu(&popup, item);
+		addMoveToTabMenu(&popup, {item});
 		popup.addSeparator();
 		QStringList members = groupUuids(item);
 		MediaObj *first = members.isEmpty() ? nullptr : MediaObj::findByUUID(members.first());
+		addTransitionMenu(&popup, members);
 		addFadesMenu(&popup, members, QTStr("FadesForGroup").arg(item->text()))->setEnabled(first != nullptr);
 		addMediaSceneMenus(popup.addMenu(QTStr("Scenes")), members);
 		MenuGuard::watch(&popup);
@@ -6223,10 +8586,11 @@ void Mediaboard::on_list_customContextMenuRequested(const QPoint &pos)
 	addMenuBox(&popup, QTStr("Loop"), obj->loopEnabled(), [this, obj](bool on) {
 		setMediaLoop(obj, on);
 	})->setEnabled(!still);
-	addVolumeWidget(&popup, obj);
+	if (hasSound(obj))
+		addVolumeWidget(&popup, obj);
 	popup.addSeparator();
+	addTransitionMenu(&popup, {obj->getUUID()});
 	addFadesMenu(&popup, {obj->getUUID()}, obj->getName());
-	popup.addAction(QTStr("Trim") + "...", this, [this, obj]() { openTrimDialog(obj); })->setEnabled(!still);
 	addHotkeyMenu(&popup, obj);
 	addPositionMenu(&popup, item);
 	addMediaSceneMenus(popup.addMenu(QTStr("Scenes")), {obj->getUUID()});
@@ -6236,8 +8600,107 @@ void Mediaboard::on_list_customContextMenuRequested(const QPoint &pos)
 	popup.exec(QCursor::pos());
 }
 
+/* A media of a source: what the Sources list can give to a board. */
+struct SourceMedia {
+	QString name, path;
+	bool loop = false;
+	float volume = 1.0f;
+	QByteArray position;
+};
+
+static void addSourceMedia(QList<SourceMedia> &out, obs_sceneitem_t *item, bool inGroup)
+{
+	obs_source_t *src = obs_sceneitem_get_source(item);
+	const QString id = QT_UTF8(obs_source_get_unversioned_id(src));
+	OBSDataAutoRelease settings = obs_source_get_settings(src);
+	QStringList paths;
+	auto files = [&](const char *key) {
+		OBSDataArrayAutoRelease list = obs_data_get_array(settings, key);
+		for (size_t i = 0; i < obs_data_array_count(list); i++) {
+			OBSDataAutoRelease d = obs_data_array_item(list, i);
+			paths << QT_UTF8(obs_data_get_string(d, "value"));
+		}
+	};
+	if (id == "ffmpeg_source" && obs_data_get_bool(settings, "is_local_file"))
+		paths << QT_UTF8(obs_data_get_string(settings, "local_file"));
+	else if (id == "image_source")
+		paths << QT_UTF8(obs_data_get_string(settings, "file"));
+	else if (id == "vlc_source")
+		files("playlist");
+	else if (id == "slideshow")
+		files("files");
+
+	for (const QString &path : paths) {
+		if (!isSupportedFile(path) || !QFileInfo(path).isFile())
+			continue;
+		SourceMedia m;
+		m.path = path;
+		m.name = paths.size() == 1 ? QT_UTF8(obs_source_get_name(src)) : QFileInfo(path).fileName();
+		m.loop = id == "ffmpeg_source" && obs_data_get_bool(settings, "looping");
+		m.volume = std::clamp(obs_source_get_volume(src), 0.0f, 1.0f);
+		if (!inGroup) { /* it shows at the same place */
+			OBSDataAutoRelease place = obs_data_create();
+			saveItemTransform(item, place);
+			m.position = obs_data_get_json(place);
+		}
+		out << m;
+	}
+}
+
+/* The sources selected in the Sources list of OBS that play or show files. */
+static QList<SourceMedia> selectedSources()
+{
+	QList<SourceMedia> out;
+	OBSSourceAutoRelease current = obs_frontend_preview_program_mode_active()
+					       ? obs_frontend_get_current_preview_scene()
+					       : obs_frontend_get_current_scene();
+	obs_scene_t *scene = current ? obs_scene_from_source(current) : nullptr;
+	if (!scene)
+		return out;
+	obs_scene_enum_items(
+		scene,
+		[](obs_scene_t *, obs_sceneitem_t *item, void *param) {
+			auto *list = static_cast<QList<SourceMedia> *>(param);
+			if (!obs_sceneitem_is_group(item)) {
+				if (obs_sceneitem_selected(item))
+					addSourceMedia(*list, item, false);
+				return true;
+			}
+			struct Group {
+				QList<SourceMedia> *list;
+				bool whole;
+			} group{list, obs_sceneitem_selected(item)};
+			obs_sceneitem_group_enum_items(
+				item,
+				[](obs_scene_t *, obs_sceneitem_t *child, void *p) {
+					Group *g = static_cast<Group *>(p);
+					if (g->whole || obs_sceneitem_selected(child))
+						addSourceMedia(*g->list, child, true);
+					return true;
+				},
+				&group);
+			return true;
+		},
+		&out);
+	std::reverse(out.begin(), out.end()); /* the top of the list first */
+	return out;
+}
+
+static bool fromSourcesList(QDropEvent *event)
+{
+	return event->source() && event->source()->inherits("SourceTree");
+}
+
 void Mediaboard::dragEnterEvent(QDragEnterEvent *event)
 {
+	if (fromSourcesList(event) && !selectedSources().isEmpty()) {
+		event->acceptProposedAction();
+		return;
+	}
+	if (boardOfDraggedTab(event)) {
+		event->acceptProposedAction();
+		return;
+	}
 	// refuse drops of our own widgets
 	if (event->source() != nullptr) {
 		event->setDropAction(Qt::IgnoreAction);
@@ -6250,16 +8713,202 @@ void Mediaboard::dragEnterEvent(QDragEnterEvent *event)
 
 void Mediaboard::dragLeaveEvent(QDragLeaveEvent *event)
 {
+	showSide(Side::None);
+	ui->list->showInsertion(nullptr);
 	event->accept();
+}
+
+/* Near an edge of the list: a board of its own on this side. Elsewhere: with the
+ * tabs of this board. */
+Mediaboard::Side Mediaboard::sideAt(QDropEvent *event, Mediaboard *from)
+{
+	const Side join = from == this ? Side::None : Side::Center;
+	QPointF pos = event->position();
+	QRectF area(0, ui->list->y(), width(), height() - ui->list->y());
+	if (!area.contains(pos) || (from == this && tabs.size() < 2))
+		return join;
+	double x = (pos.x() - area.left()) / area.width(), y = (pos.y() - area.top()) / area.height();
+	std::pair<double, Side> sides[] = {{x, Side::Left}, {1 - x, Side::Right}, {y, Side::Top}, {1 - y, Side::Bottom}};
+	auto nearest = *std::min_element(std::begin(sides), std::end(sides),
+					 [](const auto &a, const auto &b) { return a.first < b.first; });
+	return nearest.first < 0.3 ? nearest.second : join;
+}
+
+/* Like OBS does for its docks: where it would go. */
+void Mediaboard::showSide(Side side)
+{
+	tabBar->setReceiving(side == Side::Center);
+	if (side == Side::None || side == Side::Center) {
+		if (sideMark)
+			sideMark->hide();
+		return;
+	}
+	if (!sideMark) {
+		sideMark = new QWidget(this);
+		sideMark->setAttribute(Qt::WA_TransparentForMouseEvents);
+		sideMark->setStyleSheet("background: rgba(128, 160, 220, 90); border: 2px solid rgb(128, 160, 220);");
+		sideMark->setAttribute(Qt::WA_StyledBackground);
+	}
+	QRect r = rect();
+	if (side == Side::Left)
+		r.setRight(r.center().x());
+	else if (side == Side::Right)
+		r.setLeft(r.center().x());
+	else if (side == Side::Top)
+		r.setBottom(r.center().y());
+	else
+		r.setTop(r.center().y());
+	sideMark->setGeometry(r);
+	sideMark->show();
+	sideMark->raise();
+}
+
+/* Side::None: a window of its own. */
+void Mediaboard::splitTab(const QString &id, Mediaboard *from, Side side)
+{
+	QMainWindow *window = static_cast<QMainWindow *>(obs_frontend_get_main_window());
+	Mediaboard *board = from;
+	/* A board with this tab alone is only put there. */
+	if (from->tabs.size() > 1) {
+		QString name;
+		for (int n = (int)all().size() + 1;; n++) {
+			name = QTStr("Mediaboard") + " " + QString::number(n);
+			if (std::none_of(boards.begin(), boards.end(),
+					 [&](Mediaboard *b) { return b->boardName == name; }))
+				break;
+		}
+		BPtr<char> uuid = os_generate_uuid();
+		board = createBoard(QString(uuid.Get()).left(8), name);
+		if (!board) {
+			QMessageBox::warning(window, QTStr("NewBoard.Title"), QTStr("NewBoard.Failed"));
+			return;
+		}
+		board->applyDefaults();
+		board->createSource();
+		from->moveTabToBoard(id, board, true);
+	}
+
+	placeBeside(board, side);
+}
+
+/* Docked on this side of this board; floating near it when it floats too. */
+void Mediaboard::placeBeside(Mediaboard *board, Side side)
+{
+	QMainWindow *window = static_cast<QMainWindow *>(obs_frontend_get_main_window());
+	QDockWidget *here = qobject_cast<QDockWidget *>(parentWidget());
+	QDockWidget *there = qobject_cast<QDockWidget *>(board->parentWidget());
+	if (!here || !there || here == there)
+		return;
+	const QSize size = here->size();
+	const bool wide = side == Side::Left || side == Side::Right;
+	const bool first = side == Side::Left || side == Side::Top;
+	if (side == Side::None || here->isFloating()) {
+		there->setFloating(true);
+		there->resize(size);
+		QPoint place = here->mapToGlobal(QPoint(0, 0));
+		if (side == Side::None)
+			place += QPoint(40, 40);
+		else if (wide)
+			place.rx() += first ? -size.width() - 4 : size.width() + 4;
+		else
+			place.ry() += first ? -size.height() - 30 : size.height() + 30;
+		there->move(place);
+	} else {
+		const Qt::Orientation way = wide ? Qt::Horizontal : Qt::Vertical;
+		there->setFloating(false);
+		window->splitDockWidget(here, there, way);
+		if (first)
+			window->splitDockWidget(there, here, way);
+		const int half = (wide ? size.width() : size.height()) / 2;
+		there->show();
+		window->resizeDocks({here, there}, {half, half}, way);
+	}
+	there->show();
+	there->raise();
+}
+
+/* Where something that comes from elsewhere is dropped. */
+QListWidgetItem *Mediaboard::dropPlace(QDropEvent *event)
+{
+	QWidget *view = ui->list->viewport();
+	QPoint pos = view->mapFrom(this, event->position().toPoint());
+	return view->rect().contains(pos) ? ui->list->insertionAt(pos) : ui->list->currentItem();
+}
+
+/* The new media go after the current one: see add(). */
+void Mediaboard::selectPlace(QListWidgetItem *place)
+{
+	ui->list->setProperty("clearing", true); /* see SceneTree::selectionChanged */
+	ui->list->clearSelection();
+	ui->list->setCurrentItem(place, QItemSelectionModel::NoUpdate);
+	ui->list->setProperty("clearing", false);
 }
 
 void Mediaboard::dragMoveEvent(QDragMoveEvent *event)
 {
+	if (Mediaboard *from = boardOfDraggedTab(event)) {
+		Side side = sideAt(event, from);
+		showSide(side);
+		if (side == Side::None)
+			event->ignore();
+		else
+			event->acceptProposedAction();
+		return;
+	}
+	ui->list->showInsertion(dropPlace(event));
 	event->acceptProposedAction();
 }
 
 void Mediaboard::dropEvent(QDropEvent *event)
 {
+	showSide(Side::None);
+	ui->list->showInsertion(nullptr);
+	if (Mediaboard *from = boardOfDraggedTab(event)) {
+		Side side = sideAt(event, from);
+		if (side == Side::None)
+			return;
+		QString id = QString::fromUtf8(event->mimeData()->data(BoardTabs::mimeType()));
+		event->acceptProposedAction();
+		/* Once the drag is over. */
+		QPointer<Mediaboard> self = this;
+		QMetaObject::invokeMethod(
+			from,
+			[from, id, self, side]() {
+				if (!self)
+					return;
+				if (side == Side::Center)
+					from->moveTabToBoard(id, self);
+				else
+					self->splitTab(id, from, side);
+			},
+			Qt::QueuedConnection);
+		return;
+	}
+	if (fromSourcesList(event)) {
+		/* Copied: the source stays in its scene. (With "move", its list
+		 * would take the row away.) */
+		QList<SourceMedia> media = selectedSources();
+		event->setDropAction(Qt::IgnoreAction);
+		event->accept();
+		QPointer<Mediaboard> self = this;
+		selectPlace(dropPlace(event));
+		QMetaObject::invokeMethod(
+			this,
+			[self, media]() {
+				if (!self)
+					return;
+				for (const SourceMedia &m : media) {
+					MediaObj *obj = self->add(m.name, m.path);
+					obj->setVolume(m.volume);
+					obj->setPosition(m.position);
+					self->setMediaLoop(obj, m.loop);
+					self->updateItemTooltip(obj);
+				}
+			},
+			Qt::QueuedConnection);
+		return;
+	}
+	selectPlace(dropPlace(event));
 	foreach(const QUrl &url, event->mimeData()->urls())
 	{
 		QString path = url.toLocalFile();
@@ -6328,6 +8977,16 @@ void Mediaboard::mediaNameEdited(QWidget *editor)
 
 MediaRenameDelegate::MediaRenameDelegate(QObject *parent) : QStyledItemDelegate(parent) {}
 
+void MediaRenameDelegate::updateEditorGeometry(QWidget *editor, const QStyleOptionViewItem &option,
+					       const QModelIndex &index) const
+{
+	QStyleOptionViewItem line(option);
+	SceneTree *tree = qobject_cast<SceneTree *>(parent());
+	if (tree && !index.data(GroupRole).toBool())
+		line.rect = tree->lineRect(option.rect);
+	QStyledItemDelegate::updateEditorGeometry(editor, line, index);
+}
+
 void MediaRenameDelegate::setEditorData(QWidget *editor, const QModelIndex &index) const
 {
 	QStyledItemDelegate::setEditorData(editor, index);
@@ -6343,18 +9002,6 @@ QString MediaRenameDelegate::timerString(qlonglong remaining)
 }
 
 /* Readable from a distance, while the names stay light. */
-static QFont timerFont(QFont font, bool grid)
-{
-	font.setBold(true);
-	if (grid)
-		return font;
-	if (font.pointSizeF() > 0)
-		font.setPointSizeF(font.pointSizeF() * 1.1);
-	else
-		font.setPixelSize(font.pixelSize() + 1);
-	return font;
-}
-
 /* The buttons never move: they keep the same place whether the media plays or
  * not. */
 MediaRenameDelegate::Controls MediaRenameDelegate::layoutControls(const QRect &visible, bool grid, const QFont &font,
@@ -6362,7 +9009,7 @@ MediaRenameDelegate::Controls MediaRenameDelegate::layoutControls(const QRect &v
 {
 	Controls c;
 	QRect r = visible.adjusted(1, 1, -1, -1);
-	QFontMetrics fm(timerFont(font, grid));
+	QFontMetrics fm(font);
 
 	if (grid) {
 		/* A line at the bottom of the tile: stop in the middle, between
@@ -6370,6 +9017,15 @@ MediaRenameDelegate::Controls MediaRenameDelegate::layoutControls(const QRect &v
 		const int h = 18, top = r.bottom() - 6 - h;
 		const char *widest = length >= 6000000 ? "-000:00" : length >= 600000 ? "-00:00" : "-0:00";
 		int tw = still ? 0 : fm.horizontalAdvance(widest) + 2;
+		if (!still && r.width() < 3 * (h + 1) + tw + 12) {
+			/* A narrow pad: the time above the buttons. */
+			int size = std::min(h, (r.width() - 6) / 3);
+			c.timer = QRect(r.left(), top - fm.height(), r.width() - 5, fm.height());
+			c.stop = QRect(r.center().x() - size / 2, top + (h - size) / 2, size, size);
+			c.icon = c.stop.translated(size + 1, 0);
+			c.loop = c.stop.translated(-size - 1, 0);
+			return c;
+		}
 		c.timer = QRect(r.right() - 6 - tw, top, tw, h);
 		c.stop = QRect(r.center().x() - h / 2, top, h, h);
 		int over = still ? 0 : c.stop.right() + h + 3 - c.timer.left();
@@ -6388,6 +9044,11 @@ MediaRenameDelegate::Controls MediaRenameDelegate::layoutControls(const QRect &v
 	c.stop = c.icon.translated(-h - 1, 0);
 	c.timer = QRect(c.stop.left() - tw - 4, r.top(), tw, r.height());
 	return c;
+}
+
+double MediaRenameDelegate::lineAt(const QRect &wave, double level)
+{
+	return wave.bottom() - (wave.height() - 2) * volumePlace(level);
 }
 
 int MediaRenameDelegate::indentFor(const QModelIndex &index, bool grid)
@@ -6426,7 +9087,7 @@ void drawGlyph(QPainter *p, const QRect &rect, Glyph glyph, const QColor &color,
 					 -rect.height() * 0.26);
 	QColor c = color;
 	if (glyph == Glyph::Loop && !on)
-		c.setAlpha(110);
+		c.setAlpha(195);
 	p->setPen(Qt::NoPen);
 	p->setBrush(c);
 
@@ -6480,6 +9141,9 @@ void MediaRenameDelegate::paint(QPainter *painter, const QStyleOptionViewItem &o
 {
 	SceneTree *tree = qobject_cast<SceneTree *>(parent());
 	bool grid = tree && tree->GetGridMode();
+	/* Qt still draws the current one of a grid. */
+	if (tree && tree->isRowHidden(index.row()))
+		return;
 
 	/* A long name can make the row wider than the dock, and a tile can own
 	 * the end of its line: work with the visible part only. */
@@ -6535,13 +9199,138 @@ void MediaRenameDelegate::paint(QPainter *painter, const QStyleOptionViewItem &o
 		QString text = index.data(Qt::DisplayRole).toString();
 		QRect tr = r.adjusted(ar.right() - r.left() + 6, 0, -6, 0);
 		QFontMetrics fm(font);
-		text = fm.elidedText(text, Qt::ElideRight, tr.width());
+		/* Its buttons, like those of a media in the list. */
+		QVariant running = index.data(ProgressRole);
+		bool active = running.isValid(), loopOn = index.data(LoopRole).toBool();
+		bool usable = !index.data(StillRole).toBool();
+		qlonglong total = index.data(LengthRole).toLongLong();
+		Controls c = layoutControls(visible, false, option.font, false, total);
+		if (usable && (active || mouseIn))
+			tr.setRight(c.timer.left() - 4);
+		else if (usable && loopOn)
+			tr.setRight(c.loop.left() - 4);
+		text = fm.elidedText(text, Qt::ElideRight, std::max(0, tr.width()));
 		painter->drawText(tr, Qt::AlignLeft | Qt::AlignVCenter, text);
+		if (usable) {
+			bool paused = index.data(PausedRole).toBool();
+			QColor quiet = fg, hoverBg = fg;
+			quiet.setAlpha(195);
+			hoverBg.setAlpha(50);
+			if (active) {
+				QColor accent = fg;
+				accent.setAlpha(paused ? 153 : 255);
+				painter->fillRect(QRect(r.left(), r.bottom() - 1, (int)(r.width() * running.toDouble()),
+							2),
+						  accent);
+			}
+			auto over = [&](const QRect &rect) {
+				return mouseIn && rect.contains(mouse);
+			};
+			if (active || mouseIn) {
+				drawGlyph(painter, c.icon, active && !paused ? Glyph::Pause : Glyph::Play,
+					  active || over(c.icon) ? fg : quiet, over(c.icon), hoverBg);
+				drawGlyph(painter, c.stop, Glyph::Stop, active || over(c.stop) ? fg : quiet,
+					  over(c.stop), hoverBg);
+				QString time = active      ? timerString(index.data(RemainingRole).toLongLong())
+					       : total > 0 ? timerString(total).mid(1)
+							   : QString();
+				painter->setFont(option.font);
+				painter->setPen(active ? fg : quiet);
+				painter->drawText(c.timer, Qt::AlignRight | Qt::AlignVCenter, time);
+			}
+			if (active || mouseIn || loopOn)
+				drawGlyph(painter, c.loop, Glyph::Loop, fg, over(c.loop), hoverBg, loopOn);
+		}
 		painter->restore();
 		return;
 	}
 
 	int indent = indentFor(index, grid);
+
+	/* The filmstrip, then the line of the list under it. */
+	QRect film;
+	if (tree && tree->stripsShown()) {
+		film = tree->stripRect(visible, indent);
+		if (!tree->lineOver()) {
+			/* One background and one frame of the theme, for the
+			 * filmstrip and its line together. */
+			QStyleOptionViewItem panel(option);
+			panel.rect = visible.adjusted(indent, 1, 0, 0);
+			panel.text.clear();
+			panel.icon = QIcon();
+			const QWidget *widget = option.widget;
+			QStyle *style = widget ? widget->style() : QApplication::style();
+			style->drawControl(QStyle::CE_ItemViewItem, &panel, painter, widget);
+		}
+		visible = tree->lineRect(visible);
+		QString path;
+		qint64 start = 0, end = 0;
+		int unused = 0;
+		if (tree->mediaOf && tree->mediaOf(index, &path, &start, &end, &unused)) {
+			const QVariant level = index.data(LevelRole);
+			const double gain = level.isValid() ? level.toDouble() : 1.0;
+			painter->drawPixmap(film.topLeft(),
+					    MediaStrips::instance().render(path, film.size(),
+									   painter->device()->devicePixelRatioF(),
+									   start, end, gain));
+			/* The volume: the peaks follow it. */
+			QRect wave = film;
+			wave.setTop(film.bottom() + 1 - MediaStrips::instance().waveHeight(path, film.height()));
+			if (wave.height() >= 6) {
+				const double y = lineAt(wave, gain);
+				painter->fillRect(QRectF(wave.left(), y - 1, wave.width(), 3), QColor(0, 0, 0, 170));
+				painter->fillRect(QRectF(wave.left(), y, wave.width(), 1), QColor(0xD8, 0xD8, 0xDC));
+			}
+		}
+		const bool picked = option.state & QStyle::State_Selected;
+		/* Under the mouse: the filmstrip lights up too, not only the line. */
+		if (!picked && (option.state & QStyle::State_MouseOver))
+			painter->fillRect(film, QColor(255, 255, 255, 38));
+		painter->save();
+		painter->setBrush(Qt::NoBrush);
+		if (picked && tree->lineOver()) { /* no line to show it */
+			painter->setPen(QPen(option.palette.color(QPalette::Text), 1));
+			painter->drawRect(film.adjusted(0, 0, -1, -1));
+			painter->drawRect(film.adjusted(1, 1, -2, -2));
+		} else if (!picked) {
+			painter->setPen(QPen(QColor(128, 128, 128, 90), 1));
+			painter->drawRect(film.adjusted(0, 0, -1, -1));
+		}
+		painter->restore();
+	}
+
+	/* On the filmstrip: a plain dark label behind what is written and the
+	 * buttons, so that they can be read on any picture (4:1 at least, on white). */
+	const bool over = tree && tree->lineOver() && film.isValid();
+	auto drawLabel = [&](QRect at) {
+		at.setTop(visible.top() + 2);
+		at.setBottom(visible.bottom() - 2);
+		at = at.intersected(film.adjusted(2, 1, -2, -1));
+		painter->save();
+		painter->setRenderHint(QPainter::Antialiasing);
+		painter->setPen(Qt::NoPen);
+		painter->setBrush(QColor(18, 19, 23, 160));
+		painter->drawRoundedRect(QRectF(at), 3, 3);
+		painter->restore();
+	};
+	std::function<void()> drawName; /* after the elapsed time */
+	auto finish = qScopeGuard([&]() {
+		if (drawName)
+			drawName();
+	});
+
+	const bool missing = index.data(MissingRole).toBool();
+	auto drawMissing = [&](const QRectF &at) {
+		painter->save();
+		painter->setRenderHint(QPainter::Antialiasing);
+		painter->setPen(Qt::NoPen);
+		painter->setBrush(QColor(0xE8, 0x9A, 0x2C));
+		painter->drawPolygon(QPolygonF({{at.center().x(), at.top()}, at.bottomRight(), at.bottomLeft()}));
+		painter->setBrush(Qt::black);
+		painter->drawRect(QRectF(at.center().x() - 0.7, at.top() + 4.5, 1.4, 3.6));
+		painter->drawRect(QRectF(at.center().x() - 0.7, at.top() + 9, 1.4, 1.4));
+		painter->restore();
+	};
 
 	QVariant progressData = index.data(ProgressRole);
 	bool paused = index.data(PausedRole).toBool();
@@ -6557,12 +9346,14 @@ void MediaRenameDelegate::paint(QPainter *painter, const QStyleOptionViewItem &o
 	else if (mouseIn && !still && length > 0)
 		timerText = timerString(length).mid(1);
 
-	Controls controls = layoutControls(visible, grid, option.font, still, length);
+	const QFont font = grid ? tree->padFont() : option.font;
+	Controls controls = layoutControls(visible, grid, font, still, length);
 
 	/* Loop button on an idle media: when the loop is on, or on hover. */
 	bool showLoop = !still && (active || loopOn || mouseIn);
 	bool selected = option.state & QStyle::State_Selected;
-	QColor fg = option.palette.color(selected ? QPalette::HighlightedText : QPalette::Text);
+	QColor fg = over ? QColor(Qt::white)
+			 : option.palette.color(selected ? QPalette::HighlightedText : QPalette::Text);
 	QColor hoverBg = fg;
 	hoverBg.setAlpha(50);
 
@@ -6577,33 +9368,43 @@ void MediaRenameDelegate::paint(QPainter *painter, const QStyleOptionViewItem &o
 		painter->setPen(Qt::NoPen);
 		painter->setBrush(bg);
 		painter->drawRoundedRect(pad, 4, 4);
-		painter->setFont(option.font);
+		painter->setFont(font);
 		painter->setPen(fg);
-		QFontMetrics fm(option.font);
-		QRect area = pad.toRect().adjusted(6, 5, -6, 0);
-		area.setHeight(fm.height() * 2);
-		QTextLayout text(index.data(Qt::DisplayRole).toString(), option.font);
+		QFontMetrics fm(font);
+		int side = pad.width() < 90 ? 3 : 6;
+		QRect area = pad.toRect().adjusted(side, 5, -side, 0);
+		/* As many lines as there is room for, above the buttons. */
+		int room = std::max(1, ((int)pad.height() - 27) / fm.height());
+		if (!timerText.isEmpty() && controls.timer.bottom() < controls.stop.top() && room > 1)
+			room--; /* the time is there */
+		area.setHeight(fm.height() * room);
+		QTextLayout text(tree->shownName(index.data(Qt::DisplayRole).toString()), font);
 		QTextOption wrap(Qt::AlignHCenter);
 		wrap.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
 		text.setTextOption(wrap);
 		QStringList lines;
 		text.beginLayout();
-		for (QTextLine line = text.createLine(); line.isValid() && lines.size() < 2; line = text.createLine()) {
+		for (QTextLine line = text.createLine(); line.isValid() && lines.size() < room;
+		     line = text.createLine()) {
 			line.setLineWidth(area.width());
 			lines << text.text().mid(line.textStart(), line.textLength()).trimmed();
-			if (lines.size() == 2) /* the rest, shortened */
-				lines[1] =
+			if (lines.size() == room) /* the rest, shortened */
+				lines.last() =
 					fm.elidedText(text.text().mid(line.textStart()), Qt::ElideRight, area.width());
 		}
 		text.endLayout();
 		painter->drawText(area, Qt::AlignCenter, lines.join("\n"));
 		painter->restore();
+		if (missing)
+			drawMissing(QRectF(pad.left() + 4, pad.top() + 4, 13, 12));
 	} else {
 		/* Shorten long names ("...") to the visible width, keeping room
 		 * for the buttons and the time when they are shown. */
 		QStyleOptionViewItem opt(option);
 		initStyleOption(&opt, index);
-		opt.rect = visible.adjusted(indent, 0, 0, 0);
+		if (tree)
+			opt.text = tree->shownName(opt.text);
+		opt.rect = visible.adjusted(indent + (missing ? 18 : 0), 0, 0, 0);
 		QFontMetrics fm(opt.font);
 		int left = visible.right() - 8;
 		if (active || mouseIn)
@@ -6611,31 +9412,95 @@ void MediaRenameDelegate::paint(QPainter *painter, const QStyleOptionViewItem &o
 		else if (showLoop)
 			left = controls.loop.left();
 		int reserved = visible.right() - left + 10 + indent;
-		opt.text = fm.elidedText(opt.text, Qt::ElideRight, std::max(0, visible.width() - reserved));
-		const QWidget *widget = option.widget;
-		QStyle *style = widget ? widget->style() : QApplication::style();
-		style->drawControl(QStyle::CE_ItemViewItem, &opt, painter, widget);
+		opt.text = tree && !tree->namesShown()
+				   ? QString()
+				   : fm.elidedText(opt.text, Qt::ElideRight, std::max(0, visible.width() - reserved));
+		if (over) {
+			const QFont plain = option.font;
+			const int start = visible.left() + indent + 8;
+			const int room = visible.right() - reserved + indent - start - (missing ? 18 : 0);
+			const QString name = tree->namesShown()
+						     ? QFontMetrics(plain).elidedText(
+							       tree->shownName(index.data(Qt::DisplayRole).toString()),
+							       Qt::ElideRight, std::max(0, room))
+						     : QString();
+			drawName = [=, &drawMissing, &drawLabel]() {
+				const int mark = missing ? 18 : 0, wide = QFontMetrics(plain).horizontalAdvance(name);
+				if (!mark && !wide)
+					return;
+				drawLabel(QRect(start - 5, visible.top(), mark + wide + 10, 1));
+				if (missing)
+					drawMissing(QRectF(start, visible.center().y() - 5, 13, 12));
+				painter->save();
+				painter->setFont(plain);
+				painter->setPen(fg);
+				painter->drawText(QRect(start + mark, visible.top(), wide + 2, visible.height()),
+						  Qt::AlignLeft | Qt::AlignVCenter, name);
+				painter->restore();
+			};
+		} else {
+			const QWidget *widget = option.widget;
+			QStyle *style = widget ? widget->style() : QApplication::style();
+			if (film.isValid()) { /* its background is already there */
+				const QRect at = style->subElementRect(QStyle::SE_ItemViewItemText, &opt, widget);
+				painter->save();
+				painter->setFont(opt.font);
+				painter->setPen(fg);
+				painter->drawText(at.adjusted(4, 0, 4, 0),
+						  Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine, opt.text);
+				painter->restore();
+			} else {
+				style->drawControl(QStyle::CE_ItemViewItem, &opt, painter, widget);
+			}
+		}
+		if (missing && !over)
+			drawMissing(QRectF(visible.left() + indent + 6, visible.center().y() - 5, 13, 12));
 	}
 
 	QColor dimmed = fg; /* like a loop that is off */
-	dimmed.setAlpha(110);
+	dimmed.setAlpha(over ? 200 : 195);
 	auto drawTime = [&](const QColor &color) {
 		painter->save();
-		painter->setFont(timerFont(option.font, grid));
+		painter->setFont(font);
 		painter->setPen(color);
 		painter->drawText(controls.timer, Qt::AlignRight | Qt::AlignVCenter, timerText);
 		painter->restore();
 	};
 
+	/* The label of the buttons, from this one, or from the time if it is
+	 * written. */
+	auto buttonsFrom = [&](const QRect &first) {
+		const int left = timerText.isEmpty() ? first.left() - 4
+						     : controls.timer.right() + 1 -
+							       QFontMetrics(font).horizontalAdvance(timerText) - 6;
+		return QRect(QPoint(left, 0), controls.loop.bottomRight() + QPoint(4, 0));
+	};
+
+	QVariant cue = index.data(CueRole);
 	if (!active) {
+		if (cue.isValid()) { /* where it will start */
+			QRect r = grid             ? visible.adjusted(3, 3, -3, -3)
+				  : film.isValid() ? film
+						   : visible.adjusted(1 + indent, 1, -1, -1);
+			QColor color = fg;
+			int width = (int)(r.width() * cue.toDouble());
+			color.setAlpha(35);
+			painter->fillRect(QRect(r.left(), r.top(), width, r.height()), color);
+			color.setAlpha(200);
+			painter->fillRect(QRect(std::min(r.left() + width, r.right() - 1), r.top(), 2, r.height()),
+					  color);
+		}
+		if (over && (mouseIn || showLoop))
+			drawLabel(buttonsFrom(mouseIn ? (still ? controls.icon : controls.stop) : controls.loop));
 		if (showLoop)
 			drawGlyph(painter, controls.loop, Glyph::Loop, fg, mouseIn && controls.loop.contains(mouse),
 				  hoverBg, loopOn);
 		if (mouseIn) {
 			bool over = controls.icon.contains(mouse);
 			drawGlyph(painter, controls.icon, Glyph::Play, over ? fg : dimmed, over, hoverBg);
-			if (!still) /* nothing to stop yet */
-				drawGlyph(painter, controls.stop, Glyph::Stop, dimmed, false, hoverBg);
+			const bool onStop = controls.stop.contains(mouse);
+			if (!still)
+				drawGlyph(painter, controls.stop, Glyph::Stop, onStop ? fg : dimmed, onStop, hoverBg);
 			drawTime(dimmed);
 		}
 		return;
@@ -6651,7 +9516,9 @@ void MediaRenameDelegate::paint(QPainter *painter, const QStyleOptionViewItem &o
 	accent.setAlpha(paused ? 153 : 255);
 
 	/* The playhead area: the row, without the group indent. */
-	QRect r = grid ? visible.adjusted(3, 3, -3, -3) : visible.adjusted(1 + indent, 1, -1, -1);
+	QRect r = grid             ? visible.adjusted(3, 3, -3, -3)
+		  : film.isValid() ? film
+				   : visible.adjusted(1 + indent, 1, -1, -1);
 
 	/* Fill the item according to the elapsed time. */
 	QColor fill = accent;
@@ -6663,6 +9530,14 @@ void MediaRenameDelegate::paint(QPainter *painter, const QStyleOptionViewItem &o
 	/* Thin progress bar at the bottom. */
 	QRect bar(r.left(), r.bottom() - 2, (int)(r.width() * progress), 3);
 	painter->fillRect(bar, accent);
+	if (film.isValid() && !still) {
+		painter->fillRect(QRect(std::min(filled.left() + filled.width(), film.right() - 1), film.top(), 2,
+					film.height()),
+				  accent);
+	}
+
+	if (over)
+		drawLabel(buttonsFrom(still ? controls.icon : controls.stop));
 
 	/* Always the action the button does: pause while playing, play
 	 * while paused, stop, and loop. */
@@ -6808,6 +9683,7 @@ bool obs_module_load(void)
 {
 	blog(LOG_INFO, "Mediaboard plugin version %s is loaded", PLUGIN_VERSION);
 	BoardOutput::registerSource();
+	BoardOutput::missingFiles = &Mediaboard::missingFiles;
 
 	return true;
 }
@@ -6823,6 +9699,7 @@ void obs_module_post_load(void)
 
 	obs_frontend_add_event_callback(onEvent, nullptr);
 	obs_frontend_add_save_callback(onSave, nullptr);
+	registerStopAllHotkey();
 
 	registerWebsocketVendor();
 
@@ -6843,6 +9720,8 @@ void obs_module_unload(void)
 {
 	MidiControl::instance().shutdown();
 	DeviceOutput::shutdown();
+	FileJobs::shutdown();
+	MediaStrips::instance().shutdown();
 }
 
 MODULE_EXPORT const char *obs_module_description(void)
@@ -6866,6 +9745,343 @@ QStringList Mediaboard::allMediaUuids()
 	return out;
 }
 
+/* ---------- A group plays its media one after the other ---------- */
+
+static constexpr int DefaultImageTime = 5; /* seconds */
+
+static int imageTime(QListWidgetItem *header)
+{
+	int seconds = header->data(ImageTimeRole).toInt();
+	return (seconds > 0 ? seconds : DefaultImageTime) * 1000;
+}
+
+QListWidgetItem *Mediaboard::findGroup(const QString &name)
+{
+	for (int i = 0; i < ui->list->count(); i++)
+		if (isGroupItem(ui->list->item(i)) && ui->list->item(i)->text() == name)
+			return ui->list->item(i);
+	return nullptr;
+}
+
+void Mediaboard::playGroup(QListWidgetItem *header)
+{
+	stopGroup(header->text());
+	groupRuns.insert(header->text(), GroupRun());
+	playInGroup(header, 0);
+}
+
+/* The next one that can play here, -1 at the end of the group. */
+int Mediaboard::nextInGroup(QListWidgetItem *header, int from)
+{
+	const QStringList uuids = groupUuids(header);
+	const bool loop = header->data(MediaRenameDelegate::LoopRole).toBool();
+	for (int k = 0; k < uuids.size(); k++) {
+		int i = from + k;
+		if (i >= uuids.size() && !loop)
+			break;
+		i %= (int)uuids.size();
+		MediaObj *obj = MediaObj::findByUUID(uuids[i]);
+		if (obj && QFileInfo::exists(obj->getPath()) && !outputExcluded &&
+		    !excludedOn(tabOf(uuids[i]), sceneNow) && (allowedHere(obj) || obj->getDimPercent() > 0))
+			return i;
+	}
+	return -1;
+}
+
+/* From this one: the first that can play here. False: the group is over. */
+bool Mediaboard::playInGroup(QListWidgetItem *header, int from)
+{
+	const QString name = header->text();
+	const QStringList uuids = groupUuids(header);
+	const QString previous = groupRuns.value(name).uuid;
+	OBSSource old = sourceForUuid(previous);
+
+	int i = nextInGroup(header, from);
+	MediaObj *obj = i >= 0 ? MediaObj::findByUUID(uuids[i]) : nullptr;
+	if (!obj) {
+		groupRuns.remove(name);
+		if (old && (isStillSource(old) || keepers.count(old)))
+			requestStop(old, false);
+		return false;
+	}
+
+	GroupRun &run = groupRuns[name];
+	run.uuid = uuids[i];
+	run.index = i;
+	run.startedAt = QDateTime::currentMSecsSinceEpoch();
+	run.seen = run.held = false;
+	const int left = run.parted;
+	play(obj);
+	/* What left with a change of scene doesn't come back with the next one. */
+	if (left)
+		if (obs_source_t *src = sourceForUuid(uuids[i]))
+			part(src, left == SceneSound, left == ScenePicture, 0);
+
+	/* The previous one stays until the new one can be seen. */
+	obs_source_t *now = sourceForUuid(uuids[i]);
+	if (old && now && old != now && isOwnSource(old)) {
+		std::vector<obs_source_t *> &olds = replaces[now];
+		if (std::find(olds.begin(), olds.end(), old.Get()) == olds.end())
+			olds.push_back(old);
+	}
+	return true;
+}
+
+/* Its last picture must stay: another media of its group follows. */
+bool Mediaboard::keepsLast(const QString &uuid)
+{
+	return std::any_of(groupRuns.begin(), groupRuns.end(),
+			   [&](const GroupRun &run) { return run.uuid == uuid || run.nextUuid == uuid; });
+}
+
+bool Mediaboard::preloaded(const QString &uuid)
+{
+	return std::any_of(groupRuns.begin(), groupRuns.end(),
+			   [&](const GroupRun &run) { return run.next && run.nextUuid == uuid; });
+}
+
+/* Opens the next media ahead, and holds it on its first picture. */
+void Mediaboard::preloadNext(GroupRun &run, QListWidgetItem *header, int from)
+{
+	int i = nextInGroup(header, from);
+	QString uuid = i >= 0 ? groupUuids(header).value(i) : QString();
+	MediaObj *obj = uuid.isEmpty() || uuid == run.uuid ? nullptr : MediaObj::findByUUID(uuid);
+	if (!obj || isImageFile(obj->getPath())) {
+		run.next = nullptr;
+		run.nextUuid.clear();
+		return;
+	}
+	if (run.next && run.nextUuid == uuid) {
+		if (obs_source_media_get_state(run.next) == OBS_MEDIA_STATE_PLAYING)
+			obs_source_media_play_pause(run.next, true);
+		return;
+	}
+	OBSDataAutoRelease settings = obs_data_create();
+	obs_data_set_bool(settings, "is_local_file", true);
+	obs_data_set_string(settings, "local_file", QT_TO_UTF8(obj->getPath()));
+	obs_data_set_bool(settings, "looping", false);
+	obs_data_set_bool(settings, "restart_on_activate", false);
+	obs_data_set_bool(settings, "clear_on_media_end", false);
+	QString name = QString("%1 (%2)").arg(QTStr("Mediaboard"), obj->getName());
+	OBSSourceAutoRelease source = obs_source_create_private("ffmpeg_source", QT_TO_UTF8(name), settings);
+	run.next = source.Get();
+	run.nextUuid = uuid;
+}
+
+/* What just started can be seen, or heard. */
+bool Mediaboard::hasPicture(obs_source_t *src)
+{
+	/* A file that can't be read must not hold the others. */
+	auto begin = startedAt.find(src);
+	qint64 since = begin == startedAt.end() ? 0 : QDateTime::currentMSecsSinceEpoch() - begin->second;
+	if (begin == startedAt.end() || since > 3000)
+		return true;
+	if (pendingStarts.count(src))
+		return false;
+	if (isStillSource(src))
+		return obs_source_get_width(src) > 0 && since >= 80;
+	obs_media_state state = obs_source_media_get_state(src);
+	if (state == OBS_MEDIA_STATE_PAUSED) /* not the one that was held ready */
+		return since >= 500;
+	if (state != OBS_MEDIA_STATE_PLAYING)
+		return false;
+	/* A little later than what OBS says: it is drawn at its next frame. */
+	return isAudioFile(pathForSource(src)) || (obs_source_get_width(src) > 0 && timeOf(src) >= 40 && since >= 80);
+}
+
+void Mediaboard::stopGroup(const QString &name)
+{
+	auto run = groupRuns.find(name);
+	if (run == groupRuns.end())
+		return;
+	QString uuid = run->uuid;
+	groupRuns.erase(run);
+	if (obs_source_t *src = sourceForUuid(uuid))
+		requestStop(src);
+}
+
+void Mediaboard::pauseGroup(const QString &name)
+{
+	auto run = groupRuns.find(name);
+	if (run == groupRuns.end())
+		return;
+	obs_source_t *src = sourceForUuid(run->uuid);
+	if (!src)
+		return;
+	if (!isStillSource(src)) {
+		togglePause(MediaObj::findByUUID(run->uuid));
+		return;
+	}
+	/* A picture: its time stops. */
+	qint64 now = QDateTime::currentMSecsSinceEpoch();
+	if (run->held)
+		run->startedAt = now - run->shownFor;
+	else
+		run->shownFor = now - run->startedAt;
+	run->held = !run->held;
+}
+
+void Mediaboard::endRunAt(const QString &uuid)
+{
+	for (auto it = groupRuns.begin(); it != groupRuns.end();)
+		it = it->uuid == uuid ? groupRuns.erase(it) : std::next(it);
+}
+
+void Mediaboard::tickGroups(qint64 now)
+{
+	for (const QString &name : groupRuns.keys()) {
+		QListWidgetItem *header = findGroup(name);
+		if (!header) {
+			groupRuns.remove(name);
+			continue;
+		}
+		GroupRun &run = groupRuns[name];
+		const QStringList uuids = groupUuids(header);
+		int at = (int)uuids.indexOf(run.uuid);
+		/* Taken out of the group: what followed it has its place now. */
+		const int next = at >= 0 ? at + 1 : run.index;
+		if (at >= 0)
+			run.index = at;
+
+		obs_source_t *src = sourceForUuid(run.uuid);
+		if (src && isStillSource(src)) {
+			qint64 left = imageTime(header) - (now - run.startedAt);
+			if (!run.held && left <= 0)
+				playInGroup(header, next);
+			else if (!run.held && left < 2000)
+				preloadNext(run, header, next);
+			continue;
+		}
+
+		obs_media_state state = src ? obs_source_media_get_state(src) : OBS_MEDIA_STATE_NONE;
+		if (state == OBS_MEDIA_STATE_PLAYING) {
+			run.seen = true;
+			run.failed = 0;
+			MediaObj *playing = MediaObj::findByUUID(run.uuid);
+			int64_t stop = obs_source_media_get_duration(src);
+			if (playing && playing->getTrimEnd() > 0)
+				stop = stop > 0 ? std::min(stop, playing->getTrimEnd()) : playing->getTrimEnd();
+			int64_t ahead = 2000 + (cfgFor(src).crossfades() ? cfgFor(src).crossfadeMs : 0);
+			if (playing && !playing->loopEnabled() && stop > 0 && stop - timeOf(src) < ahead)
+				preloadNext(run, header, next);
+			/* Automatic crossfade: the next one starts before the end. */
+			const TabSettings &tab = cfgFor(src);
+			MediaObj *obj = MediaObj::findByUUID(run.uuid);
+			bool last = next >= uuids.size() && !header->data(MediaRenameDelegate::LoopRole).toBool();
+			if (!tab.crossfades() || !obj || obj->loopEnabled() || last || pendingStarts.count(src))
+				continue;
+			int64_t end = obs_source_media_get_duration(src);
+			if (obj->getTrimEnd() > 0)
+				end = end > 0 ? std::min(end, obj->getTrimEnd()) : obj->getTrimEnd();
+			if (uuids.size() > 1 && end - obj->getTrimStart() > 2 * tab.crossfadeMs &&
+			    end - timeOf(src) <= tab.crossfadeMs)
+				playInGroup(header, next);
+			continue;
+		}
+		if (state == OBS_MEDIA_STATE_PAUSED || (src && pendingStarts.count(src) && now - run.startedAt < 5000))
+			continue;
+		/* Over; or it never started. */
+		if (!run.seen) {
+			if (now - run.startedAt < 3000)
+				continue;
+			if (++run.failed >= uuids.size()) {
+				groupRuns.remove(name);
+				continue;
+			}
+		}
+		playInGroup(header, next);
+	}
+}
+
+/* From this media to the end, in ms; those not measured yet are missing. */
+qlonglong Mediaboard::groupLength(QListWidgetItem *header, int from)
+{
+	qlonglong total = 0;
+	const QStringList uuids = groupUuids(header);
+	for (int i = from; i < uuids.size(); i++) {
+		MediaObj *obj = MediaObj::findByUUID(uuids[i]);
+		if (!obj)
+			continue;
+		QString path = obj->getPath();
+		if (isImageFile(path)) {
+			total += imageTime(header);
+			continue;
+		}
+		auto known = lengthCache.constFind(path);
+		if (known == lengthCache.constEnd()) {
+			if (QFileInfo::exists(path))
+				requestLength(path);
+			continue;
+		}
+		int64_t end = known->length;
+		if (end > 0 && obj->getTrimEnd() > 0)
+			end = std::min(end, obj->getTrimEnd());
+		total += std::max<int64_t>(0, end - obj->getTrimStart());
+	}
+	return total;
+}
+
+/* The state of the groups, on their rows. */
+void Mediaboard::updateGroupRows()
+{
+	auto put = [](QListWidgetItem *item, int role, const QVariant &value) {
+		if (item->data(role) != value)
+			item->setData(role, value);
+	};
+	const qint64 now = QDateTime::currentMSecsSinceEpoch();
+	for (int i = 0; i < ui->list->count(); i++) {
+		QListWidgetItem *header = ui->list->item(i);
+		if (!isGroupItem(header))
+			continue;
+		const QStringList uuids = groupUuids(header);
+		put(header, MediaRenameDelegate::StillRole, uuids.isEmpty()); /* no buttons */
+		auto run = groupRuns.constFind(header->text());
+		if (run == groupRuns.constEnd()) {
+			for (int role : {MediaRenameDelegate::ProgressRole, MediaRenameDelegate::RemainingRole,
+					 MediaRenameDelegate::PausedRole})
+				put(header, role, QVariant());
+			continue;
+		}
+		qlonglong left = 0;
+		bool paused = run->held;
+		MediaObj *obj = MediaObj::findByUUID(run->uuid);
+		QListWidgetItem *item = obj ? findItem(obj) : nullptr;
+		if (obj && isImageFile(obj->getPath())) {
+			left = imageTime(header) - (run->held ? run->shownFor : now - run->startedAt);
+		} else if (item) {
+			left = item->data(MediaRenameDelegate::RemainingRole).toLongLong();
+			paused = item->data(MediaRenameDelegate::PausedRole).toBool();
+		}
+		left = std::max<qlonglong>(0, left);
+		/* A media in loop: nobody knows when the next ones come. */
+		if (!obj || !obj->loopEnabled())
+			left += groupLength(header, run->index + 1);
+		qlonglong total = std::max<qlonglong>(1, groupLength(header, 0));
+		put(header, MediaRenameDelegate::ProgressRole,
+		    std::clamp(1.0 - (double)left / (double)total, 0.0, 1.0));
+		put(header, MediaRenameDelegate::RemainingRole, left);
+		put(header, MediaRenameDelegate::PausedRole, paused);
+	}
+}
+
+void Mediaboard::addImageTime(QMenu *menu, QListWidgetItem *header)
+{
+	QWidget *line = new QWidget(menu);
+	QHBoxLayout *layout = new QHBoxLayout(line);
+	layout->setContentsMargins(12, 3, 12, 3);
+	layout->addWidget(new QLabel(QTStr("ImageTime"), line));
+	layout->addStretch(1);
+	QSpinBox *spin = new QSpinBox(line);
+	spin->setRange(1, 3600);
+	spin->setSuffix(" s");
+	spin->setValue(imageTime(header) / 1000);
+	layout->addWidget(spin);
+	connect(spin, &QSpinBox::valueChanged, this, [header](int v) { header->setData(ImageTimeRole, v); });
+	QWidgetAction *action = new QWidgetAction(menu);
+	action->setDefaultWidget(line);
+	menu->addAction(action);
+}
+
 QStringList Mediaboard::groupUuids(QListWidgetItem *header)
 {
 	QStringList out;
@@ -6882,9 +10098,8 @@ void Mediaboard::removeGroupWithMedia(QListWidgetItem *header)
 	if (!isGroupItem(header))
 		return;
 	QStringList members = groupUuids(header);
-	if (QMessageBox::question(this, QTStr("DeleteGroupAndMedia"),
-				  QTStr("ConfirmDeleteGroupAndMedia").arg(header->text()).arg(members.size())) !=
-	    QMessageBox::Yes)
+	if (!confirmed(this, QTStr("DeleteGroupAndMedia"),
+		       QTStr("ConfirmDeleteGroupAndMedia").arg(header->text()).arg(members.size())))
 		return;
 	for (const QString &uuid : members) {
 		MediaObj *o = MediaObj::findByUUID(uuid);
@@ -6933,36 +10148,24 @@ void Mediaboard::addMediaSceneMenus(QMenu *menu, const QStringList &uuids)
 			});
 		sub->addSeparator();
 		/* Elsewhere: play quieter instead of stopping (0 % = stop). */
-		addPercentWidget(
-			sub, QTStr("DimOutside"), 100, [first]() { return first ? first->getDimPercent() : 0; },
-			[this, uuids](int v) {
-				for (const QString &u : uuids)
-					if (MediaObj *o = MediaObj::findByUUID(u))
-						o->setDimPercent(v);
-				applyOutput();
-			});
+		if (std::any_of(uuids.begin(), uuids.end(),
+				[this](const QString &u) { return hasSound(MediaObj::findByUUID(u)); }))
+			addPercentWidget(
+				sub, QTStr("DimOutside"), 100, [first]() { return first ? first->getDimPercent() : 0; },
+				[this, uuids](int v) {
+					for (const QString &u : uuids)
+						if (MediaObj *o = MediaObj::findByUUID(u))
+							o->setDimPercent(v);
+					applyOutput();
+				});
 		if (include) {
-			QAction *autoPlay = sub->addAction(QTStr("AutoPlayOnInclude"));
-			autoPlay->setCheckable(true);
-			autoPlay->setChecked(first && first->getAutoPlay());
-			connect(autoPlay, &QAction::toggled, this, [uuids](bool on) {
+			addMenuBox(sub, QTStr("AutoPlayOnInclude"), first && first->getAutoPlay(), [uuids](bool on) {
 				for (const QString &u : uuids)
 					if (MediaObj *o = MediaObj::findByUUID(u))
 						o->setAutoPlay(on);
 			});
 		}
 	}
-}
-
-/* Media OBS can't seek well in: videos (key frames only), audio files with an
- * embedded picture, files where a seek already failed. */
-bool Mediaboard::isProblemMedia(MediaObj *obj, obs_source_t *src)
-{
-	if (!obj || isImageFile(obj->getPath()))
-		return false;
-	if (!isAudioFile(obj->getPath()))
-		return true;
-	return src && (unseekable.count(src) || obs_source_get_base_width(src) > 0);
 }
 
 static QString clockText(int64_t ms)
@@ -6986,7 +10189,7 @@ void Mediaboard::updateSeekBar()
 	if (src && !isStillSource(src) && (state == OBS_MEDIA_STATE_PLAYING || state == OBS_MEDIA_STATE_PAUSED)) {
 		int64_t duration = obs_source_media_get_duration(src);
 		if (duration > 0) {
-			small = clockText(obs_source_media_get_time(src));
+			small = clockText(shownTime(src));
 			full = small + " / " + clockText(duration);
 		}
 		playable = true;
@@ -7012,8 +10215,8 @@ void Mediaboard::updateSeekBar()
 	}
 
 	if (timeLabel) {
-		int room = toolbarRoom({timeAction, spacerAction, playingLabelAction}) - 14 -
-			   (playingLabelAction->isVisible() ? 30 : 0);
+		int room = toolbarRoom({timeAction, spacerAction, playingLabelAction, countAction}) - 14 -
+			   (playingLabelAction->isVisible() ? 30 : 0) - (countAction->isVisible() ? 44 : 0);
 		QFontMetrics fm(timeLabel->font());
 		QString text = fm.horizontalAdvance(full) <= room    ? full
 			       : fm.horizontalAdvance(small) <= room ? small

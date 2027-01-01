@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Prepare your videos for OBS - Mediaboard</title>
+<style>
+body{font:17px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;color:#1d1f24;background:#fff;max-width:46rem;margin:0 auto;padding:2.5rem 1.25rem 4rem}
+h1{font-size:1.9rem;line-height:1.25;margin:0 0 .5rem}h2{font-size:1.3rem;margin:2.6rem 0 .6rem}h3{font-size:1.05rem;margin:1.6rem 0 .3rem}
+p{margin:.5rem 0}li{margin:.35rem 0}table{border-collapse:collapse;width:100%;margin:.8rem 0}th,td{text-align:left;vertical-align:top;padding:.55rem .8rem .55rem 0;border-bottom:1px solid #d5d8de}
+th{font-weight:600}a{color:#0b57b7}a:focus-visible{outline:3px solid #0b57b7;outline-offset:2px}b.ui{font-weight:600;background:#eceef2;border-radius:4px;padding:.05rem .35rem}
+.wide{overflow-x:auto}@media(prefers-color-scheme:dark){body{color:#e9ebf0;background:#17191e}th,td{border-color:#3a3e48}a{color:#8dbcff}b.ui{background:#2b2f38}}
+</style>
+</head>
+<body>
+<h1>Prepare your videos for OBS</h1>
+<p>To place the playhead wherever you want, a video needs enough keyframes. One per second is enough.</p>
+
+<h2>Which format to choose</h2>
+<div class="wide"><table>
+<tr><th>Media</th><th>Recommended encoding</th></tr>
+<tr><td>Full screen video</td><td>MP4, H.264, one keyframe per second</td></tr>
+<tr><td>Video with transparency</td><td>MOV, Apple ProRes 4444 with alpha channel</td></tr>
+<tr><td>Short video, when size doesn't matter</td><td>MOV, Apple ProRes 422</td></tr>
+<tr><td>Music, sound effects</td><td>WAV, or MP3 without a cover</td></tr>
+<tr><td>Picture</td><td>PNG, or JPEG without transparency</td></tr>
+</table></div>
+
+<h2>Settings for H.264</h2>
+<ul>
+<li><b>Keyframes:</b> one per second. At 25 fps, type 25. At 30 fps, 30. At 50 fps, 50.</li>
+<li><b>Resolution and frame rate:</b> the same as in OBS (Settings &gt; Video).</li>
+<li><b>Bitrate:</b> 15 to 25 Mb/s in 1080p.</li>
+<li><b>Sound:</b> AAC, 48 kHz, 320 kb/s.</li>
+</ul>
+<p>ProRes doesn't need this setting: every picture is a keyframe. Its files are larger, about 1 GB per minute in 1080p with ProRes 422.</p>
+
+<h2>With DaVinci Resolve</h2>
+<p><a href="https://www.blackmagicdesign.com/products/davinciresolve">Download DaVinci Resolve</a></p>
+<ol>
+<li>Open the <b class="ui">Deliver</b> page, then choose <b class="ui">Custom Export</b>.</li>
+<li>In <b class="ui">Video</b>, choose <b class="ui">MP4</b> and <b class="ui">H.264</b>.</li>
+<li>For <b class="ui">Key Frames</b>, choose <b class="ui">Every</b> and type 25 (the frame rate of the video).</li>
+<li>Click <b class="ui">Add to Render Queue</b>, then <b class="ui">Render All</b>.</li>
+</ol>
+<p><b>With transparency:</b> choose <b class="ui">QuickTime</b>, <b class="ui">Apple ProRes</b>, <b class="ui">Apple ProRes 4444</b>, then tick <b class="ui">Export Alpha</b>. Depending on your computer and your version of Resolve, ProRes export may not be offered.</p>
+
+<h2>With Shutter Encoder</h2>
+<p>Free, and handy to convert several files at once. <a href="https://www.shutterencoder.com/">Download Shutter Encoder</a></p>
+<ol>
+<li>Drop your videos in the list.</li>
+<li>Choose the <b class="ui">H.264</b> function.</li>
+<li>In <b class="ui">Advanced features</b>, tick <b class="ui">Set GOP</b> and type 25.</li>
+<li>Start the conversion.</li>
+</ol>
+<p><b>Simpler:</b> choose the <b class="ui">Apple ProRes</b> function. There is no keyframe to set.</p>
+
+<h2>Replace the video in Mediaboard</h2>
+<p>Keep the same name, folder and extension as the old file: Mediaboard will read the new one (restart OBS if needed). Otherwise, add the new video and remove the old one. Always keep a copy of the original.</p>
+</body>
+</html>
