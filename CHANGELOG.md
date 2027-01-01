@@ -73,8 +73,8 @@ Going back to 4.0.1 after using tabs keeps every media, but loses which tab each
 - macOS 27.3.1, Apple silicon, OBS 33.1.0: a build made before the last fixes
 
 ### Not tested
-- Windows: nothing since 4.0.1, not even the build
-- macOS: these last fixes. Intel: not built yet
+- Windows: built, but nobody has tried this version on it yet
+- macOS: the last fixes. Intel: built, but not tried
 - A real MIDI controller
 - Export of several boards that have tabs
 
