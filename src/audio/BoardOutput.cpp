@@ -9,6 +9,9 @@
 #include <mutex>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX /* std::min and std::max stay usable */
+#endif
 #include <windows.h>
 #else
 #include <dlfcn.h>
