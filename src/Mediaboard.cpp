@@ -2466,7 +2466,8 @@ void Mediaboard::setSceneShown(bool show)
 		obs_source_get_signal_handler(ss), "remove",
 		[](void *data, calldata_t *) {
 			Mediaboard *sb = static_cast<Mediaboard *>(data);
-			QMetaObject::invokeMethod(sb, [sb]() { sb->hideSceneNow(); }, Qt::QueuedConnection);
+			QMetaObject::invokeMethod(
+				sb, [sb]() { sb->hideSceneNow(); }, Qt::QueuedConnection);
 		},
 		this);
 
@@ -8046,8 +8047,10 @@ QAction *Mediaboard::addFadeWidget(QMenu *menu, const QStringList &uuids, int in
 		}
 	};
 	QSpinBox *spinIn = nullptr, *spinOut = nullptr;
-	addMsRow(w, grid, 0, QTStr("FadeIn"), in, this, [apply](int v) { apply(true, v); }, &spinIn);
-	addMsRow(w, grid, 1, QTStr("FadeOut"), out, this, [apply](int v) { apply(false, v); }, &spinOut);
+	addMsRow(
+		w, grid, 0, QTStr("FadeIn"), in, this, [apply](int v) { apply(true, v); }, &spinIn);
+	addMsRow(
+		w, grid, 1, QTStr("FadeOut"), out, this, [apply](int v) { apply(false, v); }, &spinOut);
 
 	/* Linked: moving one moves the other. */
 	QCheckBox *link = new QCheckBox(QTStr("LinkFades"), w);
