@@ -101,9 +101,13 @@ target_sources(
     src/audio/miniaudio.c
     src/components/AbsoluteSlider.cpp
     src/components/AbsoluteSlider.hpp
+    src/components/BoardTabs.cpp
+    src/components/BoardTabs.hpp
     src/components/ClickableLabel.hpp
     src/components/SceneTree.cpp
     src/components/SceneTree.hpp
+    src/components/MediaStrips.cpp
+    src/components/MediaStrips.hpp
     src/components/SliderIgnorewheel.hpp
     src/components/SliderIgnorewheel.cpp
     src/components/MediaControls.cpp
@@ -116,6 +120,8 @@ target_sources(
     src/PluginSettings.cpp
     src/PluginSettings.hpp
     src/models/MediaData.cpp
+    src/FileJobs.cpp
+    src/FileJobs.hpp
     src/forms/MediaControls.ui
     src/forms/MediaEdit.ui
     src/forms/Mediaboard.ui

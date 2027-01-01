@@ -2,6 +2,7 @@
 
 #include <obs.hpp>
 
+#include <QMap>
 #include <QObject>
 #include <QStringList>
 #include <vector>
@@ -35,6 +36,13 @@ private:
 
 	/* Its own place in the hidden scene (JSON, empty: the one of the board). */
 	QByteArray position;
+
+	/* Its own volume on some scenes (amplitude), what it does when another
+	 * scene comes (-1: like its tab), and how long that takes (-1: like the
+	 * transition of OBS). */
+	QMap<QString, double> sceneVolumes;
+	int sceneSwitch = -1;
+	int sceneFadeMs = -1;
 
 	/* Scenes where this media may play (empty include list = all). */
 	QStringList excludeScenes;
@@ -86,13 +94,19 @@ public:
 	bool getAutoPlay() { return autoPlay; }
 	void setAutoPlay(bool v) { autoPlay = v; }
 
+	QMap<QString, double> &getSceneVolumes() { return sceneVolumes; }
+	int getSceneSwitch() { return sceneSwitch; }
+	void setSceneSwitch(int v) { sceneSwitch = v; }
+	int getSceneFade() { return sceneFadeMs; }
+	void setSceneFade(int ms) { sceneFadeMs = ms; }
+
 	QStringList &getExcludeScenes() { return excludeScenes; }
 	QStringList &getIncludeScenes() { return includeScenes; }
 	bool allowedOnScene(const QString &scene)
 	{
 		if (excludeScenes.contains(scene))
 			return false;
-		return includeScenes.isEmpty() || includeScenes.contains(scene);
+		return includeScenes.isEmpty() || includeScenes.contains(scene) || sceneVolumes.contains(scene);
 	}
 
 	void setLoopEnabled(bool enable);

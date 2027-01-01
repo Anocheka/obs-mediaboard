@@ -116,6 +116,19 @@ int64_t MediaControls::GetSliderTime(int val)
 	return seekTo;
 }
 
+int64_t MediaControls::TimeOf(obs_source_t *source)
+{
+	return timeOf ? timeOf(source) : obs_source_media_get_time(source);
+}
+
+void MediaControls::SeekTo(obs_source_t *source, int64_t ms)
+{
+	if (seekTo)
+		seekTo(source, ms);
+	else
+		obs_source_media_set_time(source, ms);
+}
+
 void MediaControls::AbsoluteSliderClicked()
 {
 	OBSSource source = OBSGetStrongRef(weakSource);
@@ -147,7 +160,7 @@ void MediaControls::AbsoluteSliderReleased()
 	if (seekTimer.isActive()) {
 		seekTimer.stop();
 		if (lastSeek != seek) {
-			obs_source_media_set_time(source, GetSliderTime(seek));
+			SeekTo(source, GetSliderTime(seek));
 		}
 
 		UpdateLabels(seek);
@@ -183,7 +196,7 @@ void MediaControls::SeekTimerCallback()
 	if (lastSeek != seek) {
 		OBSSource source = OBSGetStrongRef(weakSource);
 		if (source) {
-			obs_source_media_set_time(source, GetSliderTime(seek));
+			SeekTo(source, GetSliderTime(seek));
 		}
 		lastSeek = seek;
 	}
@@ -195,7 +208,7 @@ void MediaControls::StartMediaTimer()
 		return;
 
 	if (!mediaTimer.isActive())
-		mediaTimer.start(1000);
+		mediaTimer.start(100); /* like the rows */
 }
 
 void MediaControls::StopMediaTimer()
@@ -263,9 +276,9 @@ void MediaControls::RefreshControls()
 		id = obs_source_get_unversioned_id(source);
 	}
 
-	if (!source) {
-		/* Idle: the selected sound isn't playing. Keep the bar visible,
-		 * play starts the selected sound. */
+	/* Nothing to move in: the media does not play, or it is a picture. The bar
+	 * stays, so that the buttons above it don't move. */
+	if (!source || !(flags & OBS_SOURCE_CONTROLLABLE_MEDIA)) {
 		ui->previousButton->setVisible(false);
 		ui->nextButton->setVisible(false);
 		ui->slider->setVisible(false);
@@ -276,16 +289,8 @@ void MediaControls::RefreshControls()
 		setVisible(barVisible);
 		return;
 	}
-
-	if (!(flags & OBS_SOURCE_CONTROLLABLE_MEDIA)) {
-		SetRestartState();
-		setEnabled(false);
-		hide();
-		return;
-	} else {
-		setEnabled(true);
-		setVisible(barVisible);
-	}
+	setEnabled(true);
+	setVisible(barVisible);
 
 	ui->previousButton->setVisible(false);
 	ui->nextButton->setVisible(false);
@@ -353,7 +358,7 @@ void MediaControls::SetSliderPosition()
 		return;
 	}
 
-	float time = (float)obs_source_media_get_time(source);
+	float time = (float)TimeOf(source);
 	float duration = (float)obs_source_media_get_duration(source);
 
 	float sliderPosition;
@@ -481,10 +486,10 @@ void MediaControls::MoveSliderFoward(int seconds)
 	if (!source)
 		return;
 
-	int ms = obs_source_media_get_time(source);
+	int ms = (int)TimeOf(source);
 	ms += seconds * 1000;
 
-	obs_source_media_set_time(source, ms);
+	SeekTo(source, ms);
 	SetSliderPosition();
 }
 
@@ -495,10 +500,10 @@ void MediaControls::MoveSliderBackwards(int seconds)
 	if (!source)
 		return;
 
-	int ms = obs_source_media_get_time(source);
+	int ms = (int)TimeOf(source);
 	ms -= seconds * 1000;
 
-	obs_source_media_set_time(source, ms);
+	SeekTo(source, ms);
 	SetSliderPosition();
 }
 

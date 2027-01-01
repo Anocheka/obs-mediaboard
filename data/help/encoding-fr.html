@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Préparer ses vidéos pour OBS - Mediaboard</title>
+<style>
+body{font:17px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;color:#1d1f24;background:#fff;max-width:46rem;margin:0 auto;padding:2.5rem 1.25rem 4rem}
+h1{font-size:1.9rem;line-height:1.25;margin:0 0 .5rem}h2{font-size:1.3rem;margin:2.6rem 0 .6rem}h3{font-size:1.05rem;margin:1.6rem 0 .3rem}
+p{margin:.5rem 0}li{margin:.35rem 0}table{border-collapse:collapse;width:100%;margin:.8rem 0}th,td{text-align:left;vertical-align:top;padding:.55rem .8rem .55rem 0;border-bottom:1px solid #d5d8de}
+th{font-weight:600}a{color:#0b57b7}a:focus-visible{outline:3px solid #0b57b7;outline-offset:2px}b.ui{font-weight:600;background:#eceef2;border-radius:4px;padding:.05rem .35rem}
+.wide{overflow-x:auto}@media(prefers-color-scheme:dark){body{color:#e9ebf0;background:#17191e}th,td{border-color:#3a3e48}a{color:#8dbcff}b.ui{background:#2b2f38}}
+</style>
+</head>
+<body>
+<h1>Préparer ses vidéos pour OBS</h1>
+<p>Pour déplacer la tête de lecture où vous voulez, une vidéo doit contenir assez d'images clés. Une par seconde suffit.</p>
+
+<h2>Quel format choisir</h2>
+<div class="wide"><table>
+<tr><th>Média</th><th>Encodage recommandé</th></tr>
+<tr><td>Vidéo plein écran</td><td>MP4, H.264, une image clé par seconde</td></tr>
+<tr><td>Vidéo avec transparence</td><td>MOV, Apple ProRes 4444 avec canal alpha</td></tr>
+<tr><td>Vidéo courte, sans souci de place</td><td>MOV, Apple ProRes 422</td></tr>
+<tr><td>Musique, bruitage</td><td>WAV, ou MP3 sans pochette</td></tr>
+<tr><td>Image</td><td>PNG, ou JPEG sans transparence</td></tr>
+</table></div>
+
+<h2>Réglages pour le H.264</h2>
+<ul>
+<li><b>Images clés :</b> une par seconde. À 25 i/s, tapez 25. À 30 i/s, 30. À 50 i/s, 50.</li>
+<li><b>Résolution et images par seconde :</b> les mêmes que dans OBS (Paramètres &gt; Vidéo).</li>
+<li><b>Débit :</b> 15 à 25 Mb/s en 1080p.</li>
+<li><b>Son :</b> AAC, 48 kHz, 320 kb/s.</li>
+</ul>
+<p>Le ProRes n'a pas besoin de ce réglage : chaque image est une image clé. Ses fichiers sont plus lourds, environ 1 Go par minute en 1080p avec le ProRes 422.</p>
+
+<p>Dans la suite, les noms des réglages sont ceux des logiciels en anglais.</p>
+
+<h2>Avec DaVinci Resolve</h2>
+<p><a href="https://www.blackmagicdesign.com/products/davinciresolve">Télécharger DaVinci Resolve</a></p>
+<ol>
+<li>Ouvrez la page <b class="ui">Deliver</b>, puis choisissez <b class="ui">Custom Export</b>.</li>
+<li>Dans <b class="ui">Video</b>, choisissez <b class="ui">MP4</b> et <b class="ui">H.264</b>.</li>
+<li>Pour <b class="ui">Key Frames</b>, choisissez <b class="ui">Every</b> et tapez 25 (le nombre d'images par seconde de la vidéo).</li>
+<li>Cliquez sur <b class="ui">Add to Render Queue</b>, puis sur <b class="ui">Render All</b>.</li>
+</ol>
+<p><b>Avec transparence :</b> choisissez <b class="ui">QuickTime</b>, <b class="ui">Apple ProRes</b>, <b class="ui">Apple ProRes 4444</b>, puis cochez <b class="ui">Export Alpha</b>. Selon votre ordinateur et votre version de Resolve, l'export en ProRes peut ne pas être proposé.</p>
+
+<h2>Avec Shutter Encoder</h2>
+<p>Gratuit, et pratique pour convertir plusieurs fichiers d'un coup. <a href="https://www.shutterencoder.com/">Télécharger Shutter Encoder</a></p>
+<ol>
+<li>Glissez vos vidéos dans la liste.</li>
+<li>Choisissez la fonction <b class="ui">H.264</b>.</li>
+<li>Dans les fonctions avancées (<b class="ui">Advanced features</b>), cochez <b class="ui">Set GOP</b> et tapez 25.</li>
+<li>Lancez la conversion.</li>
+</ol>
+<p><b>Plus simple :</b> choisissez la fonction <b class="ui">Apple ProRes</b>. Il n'y a pas d'image clé à régler.</p>
+
+<h2>Remplacer la vidéo dans Mediaboard</h2>
+<p>Gardez le même nom et le même dossier que l'ancien fichier, avec la même extension : Mediaboard relira le nouveau (au besoin, redémarrez OBS). Sinon, ajoutez la nouvelle vidéo et retirez l'ancienne. Gardez toujours une copie de l'original.</p>
+</body>
+</html>

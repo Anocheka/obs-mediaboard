@@ -1,13 +1,161 @@
 #include "SceneTree.hpp"
 
+#include "MediaStrips.hpp"
+
+#include <QLabel>
 #include <QPainter>
+#include <QRegularExpression>
+#include <QScreen>
 #include <QScrollBar>
+#include <QStyleOptionSlider>
 #include <QTimer>
+#include <QWheelEvent>
+
+#include <algorithm>
+#include <cmath>
 
 #include "moc_SceneTree.cpp"
 
+/* A scroll bar with a handle at each end of its slider, like the timeline
+ * of a video editor: pull them to see more, or less, of the list. */
+class ZoomBar : public QScrollBar {
+public:
+	explicit ZoomBar(QWidget *parent) : QScrollBar(Qt::Vertical, parent) { setMouseTracking(true); }
+
+	std::function<void()> grabbed;                       /* a handle is pressed */
+	std::function<void(double factor, bool top)> pulled; /* since then */
+	std::function<void()> reset;
+
+	void setHandles(bool on)
+	{
+		handles = on;
+		/* Room for both, and for moving it. */
+		setStyleSheet(on ? "QScrollBar::handle:vertical { min-height: 44px; }" : "");
+		update();
+	}
+
+protected:
+	void paintEvent(QPaintEvent *event) override
+	{
+		if (!handles) {
+			QScrollBar::paintEvent(event);
+			return;
+		}
+		/* A round bar, with a round handle at each end. */
+		QPainter p(this);
+		p.setRenderHint(QPainter::Antialiasing);
+		p.setPen(Qt::NoPen);
+		const QRectF bar = capsule();
+		QColor back = palette().color(QPalette::Text);
+		back.setAlpha(isSliderDown() ? 95 : underMouse() ? 80 : 60);
+		p.setBrush(back);
+		p.drawRoundedRect(bar, bar.width() / 2, bar.width() / 2);
+		for (bool top : {true, false}) {
+			QColor color = palette().color(QPalette::Text);
+			color.setAlpha((held && top == heldTop) || isOver(top) ? 255 : 165);
+			p.setBrush(color);
+			const double size = bar.width() - 3;
+			p.drawEllipse(QRectF(bar.left() + 1.5, top ? bar.top() + 1.5 : bar.bottom() - 1.5 - size, size,
+					     size));
+		}
+	}
+	void mousePressEvent(QMouseEvent *event) override
+	{
+		QPoint pos = event->position().toPoint();
+		int which = handles && event->button() == Qt::LeftButton ? at(pos) : 0;
+		if (!which) {
+			QScrollBar::mousePressEvent(event);
+			return;
+		}
+		held = true;
+		heldTop = which < 0;
+		from = event->globalPosition().y();
+		length = std::max(60, slider().height());
+		grabbed();
+		update();
+	}
+	void mouseMoveEvent(QMouseEvent *event) override
+	{
+		if (!held) {
+			setCursor(handles && !isSliderDown() && at(event->position().toPoint()) ? Qt::SizeVerCursor
+												: Qt::ArrowCursor);
+			QScrollBar::mouseMoveEvent(event);
+			update();
+			return;
+		}
+		/* A longer slider: more of the list, so smaller items. */
+		double out = event->globalPosition().y() - from;
+		if (heldTop)
+			out = -out;
+		pulled(length / std::max(length * 0.1, length + out), heldTop);
+	}
+	void mouseReleaseEvent(QMouseEvent *event) override
+	{
+		if (held) {
+			held = false;
+			update();
+			return;
+		}
+		QScrollBar::mouseReleaseEvent(event);
+	}
+	void mouseDoubleClickEvent(QMouseEvent *event) override
+	{
+		if (handles && at(event->position().toPoint()))
+			reset();
+		else
+			QScrollBar::mouseDoubleClickEvent(event);
+	}
+	void leaveEvent(QEvent *event) override
+	{
+		QScrollBar::leaveEvent(event);
+		update();
+	}
+
+private:
+	bool handles = false, held = false, heldTop = false;
+	double from = 0, length = 0;
+
+	QRect slider() const
+	{
+		QStyleOptionSlider option;
+		initStyleOption(&option);
+		return style()->subControlRect(QStyle::CC_ScrollBar, &option, QStyle::SC_ScrollBarSlider, this);
+	}
+	QRectF capsule() const
+	{
+		const QRectF r = slider();
+		const double w = std::clamp(width() - 2.0, 7.0, 11.0);
+		return QRectF((width() - w) / 2, r.top() + 1, w, std::max(w * 2, r.height() - 2));
+	}
+	/* -1: the top one, 1: the bottom one */
+	int at(const QPoint &pos) const
+	{
+		QRect r = slider();
+		if (pos.y() >= r.top() - 2 && pos.y() <= r.top() + 13)
+			return -1;
+		return pos.y() >= r.bottom() - 13 && pos.y() <= r.bottom() + 2 ? 1 : 0;
+	}
+	bool isOver(bool top) const { return underMouse() && at(mapFromGlobal(QCursor::pos())) == (top ? -1 : 1); }
+};
+
 SceneTree::SceneTree(QWidget *parent_) : QListWidget(parent_)
 {
+	zoomBar = new ZoomBar(this);
+	setVerticalScrollBar(zoomBar);
+	zoomBar->grabbed = [this]() {
+		grabbedSize = gridMode ? padWidth : std::max(stripHeight, MinStrip);
+	};
+	/* What is at the other end of the slider stays there. */
+	zoomBar->pulled = [this](double factor, bool top) {
+		resizeItems(grabbedSize * factor, top ? viewport()->height() - 1 : 0);
+	};
+	zoomBar->reset = [this]() {
+		resizeItems(gridMode ? MinTileWidth : DefaultStrip, 0);
+	};
+	connect(&MediaStrips::instance(), &MediaStrips::ready, this, [this]() {
+		if (stripsShown())
+			viewport()->update();
+	});
 	installEventFilter(this);
 	setDragDropMode(InternalMove);
 	setMovement(QListView::Snap);
@@ -31,6 +179,257 @@ void SceneTree::SetGridMode(bool grid)
 
 	QResizeEvent event(size(), size());
 	resizeEvent(&event);
+}
+
+void SceneTree::SetStripMode(bool strip)
+{
+	if (strip == stripMode)
+		return;
+	stripMode = strip;
+	layoutGrid();
+	viewport()->update();
+}
+
+void SceneTree::SetSizes(int strip, int pad)
+{
+	strip = std::clamp(strip, MinStrip, MaxStrip);
+	pad = std::clamp(pad, MinPad, MaxPad);
+	if (strip == stripHeight && pad == padWidth)
+		return;
+	stripHeight = strip;
+	padWidth = pad;
+	layoutGrid();
+	viewport()->update();
+}
+
+/* anchor: the height in the view where nothing moves. */
+void SceneTree::resizeItems(double size, int anchor)
+{
+	if (preview)
+		preview->hide();
+	QListWidgetItem *still = itemAt(QPoint(8, anchor));
+	double place = 0;
+	if (still) {
+		QRect r = visualItemRect(still);
+		place = (double)(anchor - r.top()) / std::max(1, r.height());
+	}
+	int before[] = {stripHeight, padWidth};
+	SetSizes(gridMode ? stripHeight : (int)std::lround(size), gridMode ? (int)std::lround(size) : padWidth);
+	if (before[0] == stripHeight && before[1] == padWidth)
+		return;
+	if (still) {
+		doItemsLayout();
+		QRect r = visualItemRect(still);
+		verticalScrollBar()->setValue(verticalScrollBar()->value() +
+					      (int)std::lround(r.top() + place * r.height() - anchor));
+	}
+	emit sizesChanged(stripHeight, padWidth);
+}
+
+void SceneTree::wheelEvent(QWheelEvent *event)
+{
+	if (!(event->modifiers() & Qt::ControlModifier) || (!gridMode && !stripMode)) {
+		QListWidget::wheelEvent(event);
+		return;
+	}
+	double size = gridMode ? padWidth : std::max(stripHeight, MinStrip);
+	double step = size * (std::pow(1.0015, event->angleDelta().y()) - 1);
+	if (step != 0) /* at least a little */
+		step = step > 0 ? std::max(step, 1.0) : std::min(step, -1.0);
+	resizeItems(size + step, event->position().toPoint().y());
+	event->accept();
+}
+
+void SceneTree::SetLine(bool over, bool names)
+{
+	if (over == fullHeight && names == showNames)
+		return;
+	fullHeight = over;
+	showNames = names;
+	layoutGrid();
+	viewport()->update();
+}
+
+int SceneTree::themeLine() const
+{
+	QStyleOptionViewItem option;
+	initViewItemOption(&option);
+	option.features |= QStyleOptionViewItem::HasDisplay;
+	option.text = "Xg";
+	return std::max(fontMetrics().height() + 4,
+			style()->sizeFromContents(QStyle::CT_ItemViewItem, &option, QSize(), this).height());
+}
+
+/* Another theme, font size or density in the settings of OBS. */
+void SceneTree::changeEvent(QEvent *event)
+{
+	QListWidget::changeEvent(event);
+	if (event->type() == QEvent::StyleChange || event->type() == QEvent::FontChange)
+		QTimer::singleShot(0, this, [this]() {
+			layoutGrid();
+			viewport()->update();
+		});
+}
+
+int SceneTree::stripPixels() const
+{
+	return lineOver() ? std::max(stripHeight, themeLine()) : stripHeight;
+}
+
+QRect SceneTree::lineRect(const QRect &row) const
+{
+	if (!stripsShown())
+		return row;
+	/* At the bottom, as when it is under the filmstrip. */
+	return lineOver() ? QRect(row.left(), row.top() + 3 + stripPixels() - themeLine(), row.width(), themeLine())
+			  : row.adjusted(0, stripHeight + 3, 0, 0);
+}
+
+QRect SceneTree::stripRect(const QRect &row, int indent) const
+{
+	/* With a line under it: inside the frame that goes around both. */
+	const int side = lineOver() ? 1 : 3;
+	return QRect(QPoint(row.left() + side + indent, row.top() + 3),
+		     QPoint(row.right() - side, row.top() + 2 + stripPixels()));
+}
+
+bool SceneTree::previewShown() const
+{
+	return preview && preview->isVisible();
+}
+
+/* The picture under the mouse, larger, with its time. */
+void SceneTree::showPreview(const QPoint &pos)
+{
+	QListWidgetItem *under = stripsShown() && viewport()->rect().contains(pos) ? itemUnder(pos) : nullptr;
+	QString path;
+	qint64 start = 0, end = 0;
+	int indent = 0;
+	QRect r;
+	std::shared_ptr<const MediaStrip> strip;
+	if (under && mediaOf && mediaOf(indexFromItem(under), &path, &start, &end, &indent)) {
+		r = stripRect(itemRect(under), indent);
+		if (r.contains(pos))
+			strip = MediaStrips::instance().get(path);
+	}
+	const bool still = strip && strip->length <= 0;
+	if (!strip || strip->count < (still ? 1 : 2)) {
+		if (preview)
+			preview->hide();
+		return;
+	}
+	if (!preview) {
+		preview = new QLabel(this, Qt::ToolTip | Qt::FramelessWindowHint);
+		preview->setAttribute(Qt::WA_TransparentForMouseEvents);
+		preview->setAttribute(Qt::WA_ShowWithoutActivating);
+		preview->setStyleSheet("QLabel { padding: 0; margin: 0; border: none; background: black; }");
+	}
+	if (end <= 0 || end > strip->length)
+		end = strip->length;
+	double at = start + (double)(end - start) * (pos.x() - r.left()) / std::max(1, r.width());
+	/* A piece of picture: with some room around it. */
+	const bool piece = strip->sheet.hasAlphaChannel();
+	const int room = piece ? 10 : 0;
+	QSize shown = still ? strip->pictureSize().scaled(360, 200, Qt::KeepAspectRatio) : strip->pictureSize() * 5 / 4;
+	QSize size = shown + QSize(2 * room, 2 * room);
+	qreal ratio = devicePixelRatioF();
+	QPixmap picture(size * ratio);
+	picture.setDevicePixelRatio(ratio);
+	picture.fill(piece ? MediaStrip::behind() : QColor(Qt::black));
+	{
+		QPainter p(&picture);
+		p.setRenderHints(QPainter::SmoothPixmapTransform | QPainter::Antialiasing);
+		p.drawImage(QRectF(QPointF(room, room), shown), strip->sheet, QRectF(strip->pictureAt(at)));
+		if (!still) {
+			int s = (int)(at / 1000);
+			QString time = QString("%1:%2").arg(s / 60).arg(s % 60, 2, 10, QChar('0'));
+			QRect box = p.fontMetrics().boundingRect(time).adjusted(-5, -2, 5, 2);
+			box.moveBottomRight(QPoint(size.width() - 4, size.height() - 4));
+			p.setPen(Qt::NoPen);
+			p.setBrush(QColor(0, 0, 0, 170));
+			p.drawRoundedRect(box, 3, 3);
+			p.setPen(Qt::white);
+			p.drawText(box, Qt::AlignCenter, time);
+		}
+	}
+	preview->setPixmap(picture);
+	preview->resize(size);
+	QPoint place = viewport()->mapToGlobal(QPoint(pos.x() - size.width() / 2, r.top() - size.height() - 6));
+	if (QScreen *screen = this->screen()) {
+		QRect all = screen->availableGeometry();
+		place.setX(std::clamp(place.x(), all.left(), std::max(all.left(), all.right() - size.width())));
+		if (place.y() < all.top())
+			place.setY(viewport()->mapToGlobal(itemRect(under).bottomLeft()).y() + 6);
+	}
+	preview->move(place);
+	preview->show();
+}
+
+void SceneTree::mouseMoveEvent(QMouseEvent *event)
+{
+	QListWidget::mouseMoveEvent(event);
+	if (!stripsShown())
+		return;
+	showPreview(event->buttons() ? QPoint(-1, -1) : event->position().toPoint());
+	viewport()->update(); /* the line under the mouse */
+}
+
+void SceneTree::mousePressEvent(QMouseEvent *event)
+{
+	if (preview)
+		preview->hide();
+	QListWidget::mousePressEvent(event);
+}
+
+bool SceneTree::viewportEvent(QEvent *event)
+{
+	if (preview && (event->type() == QEvent::Leave || event->type() == QEvent::Hide))
+		preview->hide();
+	return QListWidget::viewportEvent(event);
+}
+
+void SceneTree::scrollContentsBy(int dx, int dy)
+{
+	if (preview)
+		preview->hide();
+	QListWidget::scrollContentsBy(dx, dy);
+}
+
+void SceneTree::SetHideExtensions(bool hide)
+{
+	if (hide == hideExtensions)
+		return;
+	hideExtensions = hide;
+	viewport()->update();
+}
+
+/* A copy is named "clip.mp4 2". */
+QString SceneTree::shownName(const QString &name) const
+{
+	static const QRegularExpression extension(
+		"\\.(mp3|aac|ogg|opus|wav|flac|m4a|mp4|mov|mkv|webm|avi|gif|png|jpg|jpeg|bmp|webp|tga)(?= \\d+$|$)",
+		QRegularExpression::CaseInsensitiveOption);
+	if (!hideExtensions)
+		return name;
+	QString out = name;
+	out.remove(extension);
+	return out.trimmed().isEmpty() ? name : out;
+}
+
+QFont SceneTree::fontFor(int tile) const
+{
+	QFont f = font();
+	double scale = std::clamp(tile / 125.0, 0.7, 1.0);
+	if (f.pointSizeF() > 0)
+		f.setPointSizeF(f.pointSizeF() * scale);
+	else
+		f.setPixelSize(std::max(8, (int)std::lround(f.pixelSize() * scale)));
+	return f;
+}
+
+QFont SceneTree::padFont() const
+{
+	return fontFor(tileWidth);
 }
 
 bool SceneTree::GetGridMode()
@@ -68,50 +467,70 @@ bool SceneTree::eventFilter(QObject *obj, QEvent *event)
  * it, so that the next one goes below; only its tile part is drawn. */
 void SceneTree::layoutGrid()
 {
+	QFontMetrics fm(font());
+	zoomBar->setHandles(gridMode || stripMode);
+	if (gridMode || stripMode)
+		setVerticalScrollMode(ScrollPerPixel);
+	else
+		resetVerticalScrollMode();
 	if (!gridMode) {
-		for (int i = 0; i < count(); i++)
-			if (item(i)->data(Qt::SizeHintRole).isValid())
-				item(i)->setData(Qt::SizeHintRole, QVariant());
+		bool sized = false;
+		const QSize row(10, lineOver() ? stripPixels() + 6 : stripHeight + 3 + themeLine());
+		for (int i = 0; i < count(); i++) {
+			QVariant now = item(i)->data(Qt::SizeHintRole);
+			bool strip = stripsShown() && !item(i)->data(HeaderRole).toBool();
+			if (strip ? now.toSize() == row : !now.isValid())
+				continue;
+			item(i)->setData(Qt::SizeHintRole, strip ? QVariant(row) : QVariant());
+			sized = true;
+		}
+		/* Always there with its handles. */
+		setVerticalScrollBarPolicy(stripMode ? Qt::ScrollBarAlwaysOn : Qt::ScrollBarAsNeeded);
+		if (sized)
+			scheduleDelayedItemsLayout();
 		return;
 	}
 
-	QFontMetrics fm(font());
-	const int tileHeight = fm.height() * 2 + 34, headerHeight = fm.height() + 12;
+	const int headerHeight = themeLine();
 	QList<QListWidgetItem *> shown;
 	for (int i = 0; i < count(); i++)
 		if (!item(i)->isHidden())
 			shown << item(i);
 
-	auto place = [&](int width, bool apply) {
-		int columns = std::max(1, width / MinTileWidth);
-		int tile = width / columns, column = 0, height = 0;
+	bool changed = false;
+	auto place = [&](int width) {
+		int columns = std::max(1, width / padWidth);
+		int tile = width / columns, column = 0;
+		int text = QFontMetrics(fontFor(tile)).height();
+		/* At least one line for the name, one for the buttons, and one
+		 * for the time where it is above them. */
+		int tileHeight = std::max((tile < 124 ? text * 2 : text) + 22 + themeLine() - fm.height(),
+					  (int)(padWidth * 0.52));
 		for (int i = 0; i < shown.size(); i++) {
 			QListWidgetItem *it = shown[i], *next = i + 1 < shown.size() ? shown[i + 1] : nullptr;
 			QSize size(width, headerHeight);
 			if (it->data(HeaderRole).toBool()) {
-				height += headerHeight;
+				column = 0;
 			} else {
 				bool last = !next || next->data(HeaderRole).toBool() ||
 					    next->data(MemberRole).toString() != it->data(MemberRole).toString();
-				if (column == 0)
-					height += tileHeight;
 				size = QSize(last ? width - column * tile : tile, tileHeight);
 				column = last || column + 1 == columns ? 0 : column + 1;
 			}
-			if (apply && it->sizeHint() != size)
+			if (it->sizeHint() != size) {
 				it->setSizeHint(size);
+				changed = true;
+			}
 		}
-		if (apply)
-			tileWidth = tile;
-		return height;
+		tileWidth = tile;
 	};
 
 	int width = contentsRect().width() - 1;
-	bool scroll = place(width, false) > contentsRect().height();
-	setVerticalScrollBarPolicy(scroll ? Qt::ScrollBarAlwaysOn : Qt::ScrollBarAlwaysOff);
-	if (scroll)
-		width -= verticalScrollBar()->sizeHint().width();
-	place(std::max(width, 40), true);
+	setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn); /* with its handles */
+	width -= verticalScrollBar()->sizeHint().width();
+	place(std::max(width, 40));
+	if (changed) /* Qt changes the sizes, but would leave the pads where they are */
+		scheduleDelayedItemsLayout();
 }
 
 QRect SceneTree::itemRect(const QRect &cell, bool header) const
@@ -133,6 +552,30 @@ QListWidgetItem *SceneTree::itemUnder(const QPoint &pos) const
 {
 	QListWidgetItem *item = itemAt(pos);
 	return item && (!gridMode || itemRect(item).contains(pos)) ? item : nullptr;
+}
+
+QListWidgetItem *SceneTree::insertionAt(const QPoint &pos) const
+{
+	QListWidgetItem *under = itemUnder(pos);
+	if (!under || under->data(HeaderRole).toBool())
+		return under;
+	QRect r = itemRect(under);
+	bool before = gridMode ? pos.x() < r.center().x() : pos.y() < r.center().y();
+	if (!before)
+		return under;
+	for (int i = row(under) - 1; i >= 0; i--)
+		if (!item(i)->isHidden())
+			return item(i);
+	return under;
+}
+
+void SceneTree::showInsertion(QListWidgetItem *after)
+{
+	int at = after ? row(after) : -1;
+	if (at == insertRow)
+		return;
+	insertRow = at;
+	viewport()->update();
 }
 
 void SceneTree::resizeEvent(QResizeEvent *event)
@@ -208,6 +651,20 @@ void SceneTree::dragLeaveEvent(QDragLeaveEvent *event)
 void SceneTree::paintEvent(QPaintEvent *event)
 {
 	QListWidget::paintEvent(event);
+	if (QListWidgetItem *after = item(insertRow)) {
+		QPainter p(viewport());
+		p.setRenderHint(QPainter::Antialiasing);
+		QRectF r = QRectF(itemRect(after)).adjusted(2, 1, -2, -1);
+		p.setPen(QPen(palette().color(QPalette::Text), 2));
+		if (after->data(HeaderRole).toBool())
+			p.drawRoundedRect(r, 3, 3); /* in this group */
+		else if (gridMode)
+			p.drawLine(r.topRight(), r.bottomRight());
+		else
+			p.drawLine(QPointF(r.left() + (after->data(MemberRole).toString().isEmpty() ? 0 : 20),
+					   r.bottom()),
+				   r.bottomRight());
+	}
 	if (!gridMode || dropRow < 0 || !count())
 		return;
 	bool end = dropRow >= count();

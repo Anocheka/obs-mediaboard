@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include <obs.hpp>
 
 #include <QTimer>
@@ -28,6 +30,8 @@ private:
 	void StopMediaTimer();
 	void RefreshControls();
 	int64_t GetSliderTime(int val);
+	int64_t TimeOf(obs_source_t *source);
+	void SeekTo(obs_source_t *source, int64_t ms);
 
 	static void OBSMediaStopped(void *data, calldata_t *calldata);
 	static void OBSMediaPlay(void *data, calldata_t *calldata);
@@ -88,6 +92,10 @@ public:
 	 * start, and can be moved. */
 	void SetIdle(int64_t duration, int64_t position, bool canSeek);
 	bool SliderShown();
+
+	/* By the board: the key frames, and the time in pause. */
+	std::function<void(obs_source_t *, int64_t)> seekTo;
+	std::function<int64_t(obs_source_t *)> timeOf;
 
 private:
 	int64_t idleDuration = 0;
